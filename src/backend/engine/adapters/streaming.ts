@@ -56,10 +56,8 @@ export class StreamingServicesAdapter implements SourceAdapter {
       return [];
     }
 
-    const searchResult = await WebCrawlerAdapter.searchLiveWeb(
-      `${cleanQuery} (site:netflix.com OR site:hotstar.com OR site:sonyliv.com OR site:primevideo.com OR site:jiocinema.com OR site:zee5.com)`,
-      limit * 2
-    );
+    const searchQueryUsed = `${cleanQuery} (site:netflix.com OR site:hotstar.com OR site:sonyliv.com OR site:primevideo.com OR site:jiocinema.com OR site:zee5.com)`;
+    const searchResult = await WebCrawlerAdapter.searchLiveWeb(searchQueryUsed, limit * 2);
 
     const results: DiscoveredItem[] = [];
     for (const item of searchResult.items) {
@@ -93,17 +91,33 @@ export class StreamingServicesAdapter implements SourceAdapter {
       if (results.length >= limit) break;
     }
 
-    const hasGoogleCse = Boolean(process.env.GOOGLE_SEARCH_API_KEY && process.env.GOOGLE_SEARCH_CX);
+    const hasGoogleCse = Boolean(process.env.GOOGLE_SEARCH_API_KEY?.trim() && process.env.GOOGLE_SEARCH_CX?.trim());
+    let finalStatus: AdapterDiagnostic['status'];
+    if (results.length > 0) {
+      finalStatus = 'LIVE_OK';
+    } else if (searchResult.status === 'BLOCKED' || searchResult.status === 'RATE_LIMITED') {
+      finalStatus = searchResult.status;
+    } else if (searchResult.status === 'NETWORK_ERROR') {
+      finalStatus = 'NETWORK_ERROR';
+    } else {
+      finalStatus = hasGoogleCse ? 'NO_RESULTS' : 'REQUIRES_API_KEY';
+    }
+
     this.lastDiagnostic = {
       adapterId: this.id,
       adapterName: this.name,
       sourceCategory: this.sourceCategory,
-      status: results.length > 0 ? 'LIVE_OK' : (hasGoogleCse ? 'NO_RESULTS' : 'REQUIRES_API_KEY'),
+      status: finalStatus,
       candidatesFound: results.length,
       requiresCredentials: !hasGoogleCse && results.length === 0,
+      executedQueries: [searchQueryUsed],
+      httpStatus: searchResult.httpStatus,
+      providerUsed: searchResult.providerUsed,
       message:
         results.length > 0
           ? `Discovered ${results.length} verified OTT catalog page(s) via ${searchResult.providerUsed}.`
+          : finalStatus === 'BLOCKED' || finalStatus === 'RATE_LIMITED'
+          ? `OTT search ${finalStatus} via ${searchResult.providerUsed}: ${searchResult.error || `HTTP ${searchResult.httpStatus || 'unknown'}`}.${!hasGoogleCse ? ' Configure GOOGLE_SEARCH_API_KEY & GOOGLE_SEARCH_CX for Google Custom Search OTT catalog indexing.' : ''}`
           : `0 public OTT catalog pages returned for "${cleanQuery}" via ${searchResult.providerUsed}.${!hasGoogleCse ? ' Configure GOOGLE_SEARCH_API_KEY & GOOGLE_SEARCH_CX for deeper OTT catalog indexing.' : ''}`
     };
 

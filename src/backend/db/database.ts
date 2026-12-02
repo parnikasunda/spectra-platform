@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import { 
   ReferenceItem, 
   FrameFingerprint, 
+  AudioFingerprint,
   DiscoveryJob, 
   CandidateItem, 
   EvidenceRecord, 
@@ -21,18 +22,46 @@ import {
   ImageAvailabilityStatus,
   ReferenceFrameAuditItem,
   SearchCoverageSnapshot,
-  DiscoveryPresetMode
+  DiscoveryPresetMode,
+  DomainIntelligenceRecord,
+  DomainIntelligenceSummary,
+  DomainClassification,
+  DomainAccessibilityStatus,
+  DomainDiscoveryOrigin,
+  DomainAssociatedPage,
+  DomainHistoryEvent
 } from '../types.js';
 import { CandidateResearchEngine } from '../engine/candidateResearch.js';
 import { FingerprintEngine } from '../engine/fingerprint.js';
+import {
+  DbMutationEvent,
+  SPECTRA_TABLES_IN_ORDER,
+  SpectraTableName,
+  SqliteBridge,
+  TABLE_COLUMNS
+} from '../storage/postgresStore.js';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'argus.db');
 
-export class ArgusDatabase {
+export class ArgusDatabase implements SqliteBridge {
   private db: DatabaseSync;
   private dbFilePath: string;
   private thumbnailsDir: string;
+  private mutationListener: ((event: DbMutationEvent) => void) | null = null;
+  private audioExtractionStates = new Map<
+    string,
+    {
+      status: 'EXTRACTING' | 'COMPLETE' | 'PARTIAL' | 'NO_AUDIO_STREAM' | 'FAILED';
+      progressPct: number;
+      extractedSegments: number;
+      expectedSegments: number;
+      extractedDurationSec: number;
+      codec?: string;
+      error?: string;
+      updatedAt: string;
+    }
+  >();
 
   constructor(customDbFile?: string) {
     const envDbPath =
@@ -90,6 +119,111 @@ export class ArgusDatabase {
     try {
       this.db.close();
     } catch {}
+  }
+
+  public setMutationListener(listener: ((event: DbMutationEvent) => void) | null): void {
+    this.mutationListener = listener;
+  }
+
+  private emitUpsertByKey(table: SpectraTableName, keyCol: string, keyVal: string): void {
+    if (!this.mutationListener) return;
+    try {
+      const row = this.db.prepare(`SELECT * FROM "${table}" WHERE "${keyCol}" = ?`).get(keyVal) as
+        | Record<string, any>
+        | undefined;
+      if (row) {
+        this.mutationListener({ type: 'UPSERT_ROWS', table, rows: [{ ...row }] });
+      }
+    } catch {}
+  }
+
+  private emitRows(table: SpectraTableName, rows: Record<string, any>[]): void {
+    if (!this.mutationListener || rows.length === 0) return;
+    try {
+      this.mutationListener({ type: 'UPSERT_ROWS', table, rows });
+    } catch {}
+  }
+
+  private emitDeleteByKey(table: SpectraTableName, column: string, value: string): void {
+    if (!this.mutationListener) return;
+    try {
+      this.mutationListener({ type: 'DELETE_BY_KEY', table, column, value });
+    } catch {}
+  }
+
+  public checkIntegrity(): { ok: boolean; error?: string } {
+    try {
+      const row = this.db.prepare(`PRAGMA integrity_check`).get() as { integrity_check?: string } | undefined;
+      const ok = row?.integrity_check === 'ok';
+      return ok ? { ok: true } : { ok: false, error: String(row?.integrity_check || 'SQLite integrity check failed') };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'SQLite integrity check threw error' };
+    }
+  }
+
+  public getTableCounts(): Record<string, number> {
+    const counts: Record<string, number> = {};
+    for (const table of SPECTRA_TABLES_IN_ORDER) {
+      try {
+        const row = this.db.prepare(`SELECT COUNT(*) as cnt FROM "${table}"`).get() as { cnt?: number };
+        counts[table] = Number(row?.cnt || 0);
+      } catch {
+        counts[table] = 0;
+      }
+    }
+    return counts;
+  }
+
+  public exportAllTables(): Record<SpectraTableName, Record<string, any>[]> {
+    const out = {} as Record<SpectraTableName, Record<string, any>[]>;
+    for (const table of SPECTRA_TABLES_IN_ORDER) {
+      const pk = table === 'domain_intelligence_registry' ? 'domain' : 'id';
+      const rows = this.db.prepare(`SELECT * FROM "${table}" ORDER BY "${pk}" ASC`).all() as Record<string, any>[];
+      out[table] = rows.map(r => ({ ...r }));
+    }
+    return out;
+  }
+
+  public hydrateAllTables(
+    tables: Partial<Record<SpectraTableName, Record<string, any>[]>>,
+    options: { overwriteExisting?: boolean } = {}
+  ): Record<string, number> {
+    const hydratedCounts: Record<string, number> = {};
+    const verb = options.overwriteExisting ? 'INSERT OR REPLACE' : 'INSERT OR IGNORE';
+
+    this.db.exec('PRAGMA foreign_keys = OFF;');
+    this.db.exec('BEGIN TRANSACTION;');
+    try {
+      for (const table of SPECTRA_TABLES_IN_ORDER) {
+        const rows = Array.isArray(tables[table]) ? tables[table]! : [];
+        hydratedCounts[table] = 0;
+        if (rows.length === 0) continue;
+
+        const cols = TABLE_COLUMNS[table];
+        const colList = cols.map(c => `"${c}"`).join(', ');
+        const placeholders = cols.map(() => '?').join(', ');
+        const stmt = this.db.prepare(`${verb} INTO "${table}" (${colList}) VALUES (${placeholders})`);
+
+        for (const row of rows) {
+          const vals = cols.map(c => (row[c] === undefined ? null : row[c]));
+          const res = stmt.run(...vals);
+          if (Number(res.changes || 0) > 0) {
+            hydratedCounts[table]++;
+          }
+        }
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      throw err;
+    } finally {
+      try { this.db.exec('PRAGMA foreign_keys = ON;'); } catch {}
+    }
+
+    try {
+      this.syncUserReferencesJournal();
+    } catch {}
+    return hydratedCounts;
   }
 
   private initSchema() {
@@ -298,6 +432,40 @@ export class ArgusDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_coverage_snap_ref ON coverage_snapshots(reference_id);
       CREATE INDEX IF NOT EXISTS idx_coverage_snap_job ON coverage_snapshots(job_id);
+
+      CREATE TABLE IF NOT EXISTS reference_audio_fingerprints (
+        id TEXT PRIMARY KEY,
+        reference_id TEXT NOT NULL,
+        timestamp_sec REAL NOT NULL,
+        frame_index INTEGER NOT NULL,
+        segment_duration_sec REAL DEFAULT 2.0,
+        audio_phash_hex TEXT NOT NULL,
+        rms_energy REAL NOT NULL DEFAULT 0,
+        spectral_peaks INTEGER NOT NULL DEFAULT 0,
+        audio_codec TEXT,
+        sample_rate INTEGER DEFAULT 8000,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (reference_id) REFERENCES reference_items(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_ref_audio_fp_ref_id ON reference_audio_fingerprints(reference_id);
+
+      CREATE TABLE IF NOT EXISTS candidate_audio_fingerprints (
+        id TEXT PRIMARY KEY,
+        candidate_id TEXT NOT NULL,
+        timestamp_sec REAL NOT NULL,
+        frame_index INTEGER NOT NULL,
+        segment_duration_sec REAL DEFAULT 2.0,
+        audio_phash_hex TEXT NOT NULL,
+        rms_energy REAL NOT NULL DEFAULT 0,
+        spectral_peaks INTEGER NOT NULL DEFAULT 0,
+        audio_codec TEXT,
+        sample_rate INTEGER DEFAULT 8000,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (candidate_id) REFERENCES candidates(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_cand_audio_fp_cand_id ON candidate_audio_fingerprints(candidate_id);
     `);
 
     // Safe schema migrations for existing databases
@@ -468,6 +636,44 @@ export class ArgusDatabase {
 
     // Seed persistent configurable discovery sources (including https://o2tvseries4u.com/)
     try {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS domain_intelligence_registry (
+          domain TEXT PRIMARY KEY,
+          canonical_domain TEXT NOT NULL,
+          root_brand_token TEXT NOT NULL,
+          classification TEXT NOT NULL,
+          classification_confidence REAL DEFAULT 0.5,
+          classification_evidence_json TEXT NOT NULL,
+          discovery_origin TEXT NOT NULL,
+          first_discovered_at TEXT NOT NULL,
+          last_seen_at TEXT NOT NULL,
+          last_revisited_at TEXT,
+          revisit_count INTEGER DEFAULT 0,
+          accessibility_status TEXT NOT NULL DEFAULT 'UNKNOWN',
+          last_http_status INTEGER DEFAULT 0,
+          last_latency_ms REAL DEFAULT 0,
+          redirect_target_domain TEXT,
+          related_mirror_domains_json TEXT NOT NULL DEFAULT '[]',
+          associated_pages_json TEXT NOT NULL DEFAULT '[]',
+          embedded_hosts_json TEXT NOT NULL DEFAULT '[]',
+          direct_media_urls_json TEXT NOT NULL DEFAULT '[]',
+          direct_media_count INTEGER DEFAULT 0,
+          candidate_count INTEGER DEFAULT 0,
+          matched_reference_ids_json TEXT NOT NULL DEFAULT '[]',
+          potential_match_count INTEGER DEFAULT 0,
+          confirmed_infringement_count INTEGER DEFAULT 0,
+          discovery_history_json TEXT NOT NULL DEFAULT '[]',
+          notes TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_domain_intel_classification ON domain_intelligence_registry(classification);
+        CREATE INDEX IF NOT EXISTS idx_domain_intel_brand ON domain_intelligence_registry(root_brand_token);
+        CREATE INDEX IF NOT EXISTS idx_domain_intel_access ON domain_intelligence_registry(accessibility_status);
+      `);
+    } catch (domTableErr: any) {
+      console.warn('[DB Migration] domain_intelligence_registry notice:', domTableErr.message);
+    }
+
+    try {
       const nowIso = new Date().toISOString();
       const seedSourcesStmt = this.db.prepare(`
         INSERT OR IGNORE INTO discovery_sources (
@@ -509,12 +715,33 @@ export class ArgusDatabase {
         } catch {}
       }
 
-      // Purge legacy lavfi testsrc / testsrc2 colour bars only on curated FORENSIC_SAMPLE fixtures; never invalidate user-registered references on startup
-      const refRows = this.db.prepare(`SELECT id, source_type, source_url, file_path, status FROM reference_items`).all() as { id: string; source_type?: string; source_url?: string; file_path?: string; status: string }[];
+      // Purge legacy lavfi testsrc / testsrc2 colour bars only on curated FORENSIC_SAMPLE fixtures; never invalidate or overwrite user-registered references on startup
+      const refRows = this.db
+        .prepare(`SELECT id, source_type, source_url, file_path, status, extraction_status, fingerprint_count, extracted_frame_count FROM reference_items`)
+        .all() as {
+        id: string;
+        source_type?: string;
+        source_url?: string;
+        file_path?: string;
+        status: string;
+        extraction_status?: string;
+        fingerprint_count?: number;
+        extracted_frame_count?: number;
+      }[];
       for (const ref of refRows) {
         if (ref.source_type === 'FORENSIC_SAMPLE' && ref.file_path && ref.file_path.includes('/uploads/')) {
           this.db.prepare(`UPDATE reference_items SET source_type = 'UPLOAD' WHERE id = ?`).run(ref.id);
           ref.source_type = 'UPLOAD';
+        }
+        // Strictly preserve protected & already-complete user-owned references without mutating them on startup
+        if (
+          this.isUserOwnedReference(ref) &&
+          ref.status === 'FINGERPRINTED' &&
+          ref.extraction_status === 'COMPLETE' &&
+          (ref.fingerprint_count || 0) > 0 &&
+          ref.extracted_frame_count === ref.fingerprint_count
+        ) {
+          continue;
         }
         if (ref.source_type === 'FORENSIC_SAMPLE') {
           const fps = this.db.prepare(`SELECT phash_hex FROM reference_fingerprints WHERE reference_id = ?`).all(ref.id) as { phash_hex: string }[];
@@ -566,7 +793,7 @@ export class ArgusDatabase {
             );
           }
         }
-        // Backfill extraction completeness telemetry on existing reference rows
+        // Backfill extraction completeness telemetry only on references that are not yet complete
         this.syncReferenceExtractionCompleteness(ref.id);
       }
 
@@ -583,6 +810,7 @@ export class ArgusDatabase {
       // and their extracted thumbnail sets (e.g., interrupted or uncommitted multi-hour uploads)
       if (this.dbFilePath === DB_FILE) {
         this.recoverOrphanedUploadedReferences();
+        this.repairCandidateRelevanceAndCleanContaminatedRows();
       }
 
       // Ensure the durable user-reference journal is synchronized with all active user references
@@ -755,6 +983,7 @@ export class ArgusDatabase {
         progressPct,
         refId
       );
+      this.emitUpsertByKey('reference_items', 'id', refId);
       this.syncUserReferencesJournal();
       return this.getReferenceById(refId);
     } catch {
@@ -843,6 +1072,7 @@ export class ArgusDatabase {
       item.extraction_progress_pct ?? (item.fingerprint_count > 0 ? 100 : 0),
       item.notes || null
     );
+    this.emitUpsertByKey('reference_items', 'id', item.id);
     this.clearTombstonedReferenceId(item.id);
     this.syncUserReferencesJournal();
   }
@@ -938,6 +1168,7 @@ export class ArgusDatabase {
       item.extraction_progress_pct ?? null,
       item.notes || null
     );
+    this.emitUpsertByKey('reference_items', 'id', item.id);
     this.clearTombstonedReferenceId(item.id);
     this.syncUserReferencesJournal();
   }
@@ -981,10 +1212,18 @@ export class ArgusDatabase {
     if (fields.length === 0) return;
     values.push(id);
     this.db.prepare(`UPDATE reference_items SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+    this.emitUpsertByKey('reference_items', 'id', id);
+  }
+
+  public updateReferenceFilePath(id: string, filePath: string): void {
+    this.db.prepare(`UPDATE reference_items SET file_path = ? WHERE id = ?`).run(filePath, id);
+    this.emitUpsertByKey('reference_items', 'id', id);
+    this.syncUserReferencesJournal();
   }
 
   public markReferenceInvalid(id: string, reason: string): void {
     this.db.prepare(`DELETE FROM reference_fingerprints WHERE reference_id = ?`).run(id);
+    this.emitDeleteByKey('reference_fingerprints', 'reference_id', id);
     this.db.prepare(`
       UPDATE reference_items
       SET status = 'INVALID',
@@ -996,10 +1235,12 @@ export class ArgusDatabase {
           notes = ?
       WHERE id = ?
     `).run(reason, reason, id);
+    this.emitUpsertByKey('reference_items', 'id', id);
   }
 
   public clearReferenceFingerprints(refId: string): void {
     this.db.prepare(`DELETE FROM reference_fingerprints WHERE reference_id = ?`).run(refId);
+    this.emitDeleteByKey('reference_fingerprints', 'reference_id', refId);
   }
 
   public updateReferenceFingerprintCount(
@@ -1110,6 +1351,7 @@ export class ArgusDatabase {
               this.db
                 .prepare(`UPDATE reference_fingerprints SET thumbnail_url = ?, thumbnail_path = ? WHERE id = ?`)
                 .run(webRoute, webRoute, fpId);
+              this.emitUpsertByKey('reference_fingerprints', 'id', fpId);
               return webRoute;
             }
           } else {
@@ -1149,11 +1391,17 @@ export class ArgusDatabase {
       has_base64?: number;
     }>;
 
+    const refMeta = this.db
+      .prepare(`SELECT expected_frame_count FROM reference_items WHERE id = ?`)
+      .get(refId) as { expected_frame_count?: number } | undefined;
+    const expectedCount = Number(refMeta?.expected_frame_count || 0);
+
     const totalIndexed = extractedFrameCount !== undefined && extractedFrameCount > 0 ? extractedFrameCount : rows.length;
+    const targetRequired = Math.max(totalIndexed, expectedCount);
     if (totalIndexed === 0 || rows.length === 0) {
       return {
         retrievable_frame_image_count: 0,
-        missing_frame_image_count: 0,
+        missing_frame_image_count: expectedCount > 0 ? expectedCount : 0,
         image_availability_status: 'NOT_EXTRACTED'
       };
     }
@@ -1174,9 +1422,9 @@ export class ArgusDatabase {
       }
     }
 
-    const missing = Math.max(0, totalIndexed - retrievable);
+    const missing = Math.max(0, targetRequired - retrievable);
     const status: ImageAvailabilityStatus =
-      retrievable >= totalIndexed
+      retrievable >= targetRequired
         ? 'COMPLETE'
         : retrievable > 0
         ? 'PARTIAL_IMAGES_MISSING'
@@ -1248,6 +1496,7 @@ export class ArgusDatabase {
                   if (ref.id) {
                     try {
                       this.db.prepare(`UPDATE reference_items SET file_path = ? WHERE id = ?`).run(fullEntry, ref.id);
+                      this.emitUpsertByKey('reference_items', 'id', ref.id);
                     } catch {}
                   }
                   return fullEntry;
@@ -1549,6 +1798,7 @@ export class ArgusDatabase {
       let regeneratedFromSourceVideoCount = 0;
       let backfilledBase64Count = 0;
       let firstValidRoute: string | undefined = undefined;
+      const repairedFpIds: string[] = [];
 
       for (const fp of fps) {
         const normalizedRoute =
@@ -1573,11 +1823,13 @@ export class ArgusDatabase {
                 const buf = fs.readFileSync(targetDiskPath);
                 const dataUri = `data:image/jpeg;base64,${buf.toString('base64')}`;
                 updateFpStmt.run(dataUri, canonicalWebRoute, canonicalWebRoute, fp.id);
+                repairedFpIds.push(fp.id);
                 backfilledBase64Count++;
               } else {
                 this.db
                   .prepare(`UPDATE reference_fingerprints SET thumbnail_path = ?, thumbnail_url = ? WHERE id = ?`)
                   .run(canonicalWebRoute, canonicalWebRoute, fp.id);
+                repairedFpIds.push(fp.id);
               }
             } catch {}
           }
@@ -1597,6 +1849,7 @@ export class ArgusDatabase {
               if (buf.length >= 64 && buf[0] === 0xff && buf[1] === 0xd8) {
                 fs.writeFileSync(targetDiskPath, buf);
                 updateFpStmt.run(rawB64Data, canonicalWebRoute, canonicalWebRoute, fp.id);
+                repairedFpIds.push(fp.id);
                 retrievableCount++;
                 repairedFromBase64Count++;
                 if (!firstValidRoute) firstValidRoute = canonicalWebRoute;
@@ -1624,6 +1877,7 @@ export class ArgusDatabase {
             fs.writeFileSync(targetDiskPath, buf);
             const dataUri = `data:image/jpeg;base64,${buf.toString('base64')}`;
             updateFpStmt.run(dataUri, canonicalWebRoute, canonicalWebRoute, fp.id);
+            repairedFpIds.push(fp.id);
             retrievableCount++;
             repairedFromSiblingBatchCount++;
             backfilledBase64Count++;
@@ -1643,6 +1897,7 @@ export class ArgusDatabase {
           );
           if (regen) {
             updateFpStmt.run(regen.thumbnailData, regen.thumbnailPath, regen.thumbnailUrl, fp.id);
+            repairedFpIds.push(fp.id);
             retrievableCount++;
             regeneratedFromSourceVideoCount++;
             backfilledBase64Count++;
@@ -1652,17 +1907,46 @@ export class ArgusDatabase {
         }
       }
 
+      if (repairedFpIds.length > 0 && this.mutationListener) {
+        const updatedRows: Record<string, any>[] = [];
+        const selectStmt = this.db.prepare(`SELECT * FROM reference_fingerprints WHERE id = ?`);
+        for (const fpId of repairedFpIds) {
+          const row = selectStmt.get(fpId) as Record<string, any> | undefined;
+          if (row) updatedRows.push(row);
+        }
+        if (updatedRows.length > 0) {
+          this.emitRows('reference_fingerprints', updatedRows);
+        }
+      }
+
       if (firstValidRoute && ref.thumbnail_url !== firstValidRoute) {
         try {
           this.db.prepare(`UPDATE reference_items SET thumbnail_url = ? WHERE id = ?`).run(firstValidRoute, ref.id);
+          this.emitUpsertByKey('reference_items', 'id', ref.id);
         } catch {}
       }
 
-      // Synchronize extraction status, progress percentage, and reference status with the audited frame & image completeness
-      const syncedRef = this.syncReferenceExtractionCompleteness(ref.id);
-
       const indexedCount = fps.length;
       const missingCount = Math.max(0, indexedCount - retrievableCount);
+      const anyRepairsPerformed =
+        repairedFromBase64Count > 0 ||
+        repairedFromSiblingBatchCount > 0 ||
+        regeneratedFromSourceVideoCount > 0 ||
+        backfilledBase64Count > 0;
+      const alreadyCompleteAndUntouched =
+        !anyRepairsPerformed &&
+        missingCount === 0 &&
+        indexedCount > 0 &&
+        ref.status === 'FINGERPRINTED' &&
+        ref.extraction_status === 'COMPLETE' &&
+        ref.fingerprint_count === indexedCount &&
+        ref.extracted_frame_count === indexedCount;
+
+      // Avoid mutating already-complete reference rows on routine startup audits
+      const syncedRef = alreadyCompleteAndUntouched
+        ? ref
+        : this.syncReferenceExtractionCompleteness(ref.id);
+
       const availabilityStatus: ImageAvailabilityStatus =
         indexedCount === 0
           ? 'NOT_EXTRACTED'
@@ -1826,6 +2110,7 @@ export class ArgusDatabase {
       const sourceVideoAvailable = Boolean(
         this.resolveExistingReferenceVideoPath(row) || (row.media_url && String(row.media_url).startsWith('http'))
       );
+      const audioSummary = this.getReferenceAudioSummary(row.id, row.duration_sec);
       if (
         row.status === 'INVALID' ||
         row.status === 'METADATA_REGISTERED' ||
@@ -1841,7 +2126,8 @@ export class ArgusDatabase {
           retrievable_frame_image_count: 0,
           missing_frame_image_count: 0,
           image_availability_status: 'NOT_EXTRACTED',
-          source_video_available: sourceVideoAvailable
+          source_video_available: sourceVideoAvailable,
+          ...audioSummary
         };
       }
       const fp0 = fpStmt.get(row.id) as { id: string; thumbnail_url?: string; thumbnail_path?: string; thumbnail_data?: string } | undefined;
@@ -1861,7 +2147,8 @@ export class ArgusDatabase {
         image_availability_status: imgTelemetry.image_availability_status,
         source_video_available: sourceVideoAvailable,
         thumbnail_url: persistedThumb,
-        first_thumbnail: persistedThumb
+        first_thumbnail: persistedThumb,
+        ...audioSummary
       };
     });
   }
@@ -1873,6 +2160,7 @@ export class ArgusDatabase {
     const sourceVideoAvailable = Boolean(
       this.resolveExistingReferenceVideoPath(row) || (row.media_url && String(row.media_url).startsWith('http'))
     );
+    const audioSummary = this.getReferenceAudioSummary(row.id, row.duration_sec);
     if (
       row.status === 'INVALID' ||
       row.status === 'METADATA_REGISTERED' ||
@@ -1888,7 +2176,8 @@ export class ArgusDatabase {
         retrievable_frame_image_count: 0,
         missing_frame_image_count: 0,
         image_availability_status: 'NOT_EXTRACTED',
-        source_video_available: sourceVideoAvailable
+        source_video_available: sourceVideoAvailable,
+        ...audioSummary
       };
     }
     const fpStmt = this.db.prepare(`
@@ -1915,14 +2204,19 @@ export class ArgusDatabase {
       image_availability_status: imgTelemetry.image_availability_status,
       source_video_available: sourceVideoAvailable,
       thumbnail_url: persistedThumb,
-      first_thumbnail: persistedThumb
+      first_thumbnail: persistedThumb,
+      ...audioSummary
     };
   }
 
-  public deleteReference(id: string): boolean {
+  public deleteReference(id: string, options?: { allowProtected?: boolean }): boolean {
+    if (ArgusDatabase.PROTECTED_USER_REFERENCE_IDS.has(id) && options?.allowProtected !== true) {
+      throw new Error(`Reference "${id}" is permanently protected and cannot be deleted.`);
+    }
     this.recordTombstonedReferenceId(id);
     const stmt = this.db.prepare(`DELETE FROM reference_items WHERE id = ?`);
     stmt.run(id);
+    this.emitDeleteByKey('reference_items', 'id', id);
     this.syncUserReferencesJournal();
     return true;
   }
@@ -1938,6 +2232,7 @@ export class ArgusDatabase {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const embedAllBase64 = fps.length <= 500;
+    const emittedRefFps: Record<string, any>[] = [];
     for (const fp of fps) {
       let thumbData = fp.thumbnail_data || null;
       const safeRefPrefix = (fp.reference_id || 'ref').replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -1970,6 +2265,8 @@ export class ArgusDatabase {
         }
       }
 
+      const resolvedThumbPath = normalizedRoute || fp.thumbnail_path || fp.thumbnail_url || null;
+      const resolvedThumbUrl = normalizedRoute || fp.thumbnail_url || fp.thumbnail_path || null;
       stmt.run(
         fp.id,
         fp.reference_id!,
@@ -1980,10 +2277,29 @@ export class ArgusDatabase {
         fp.crop_phash_hex || null,
         fp.avg_luminance ?? 0,
         thumbData,
-        normalizedRoute || fp.thumbnail_path || fp.thumbnail_url || null,
-        normalizedRoute || fp.thumbnail_url || fp.thumbnail_path || null,
+        resolvedThumbPath,
+        resolvedThumbUrl,
         fp.created_at
       );
+      if (this.mutationListener) {
+        emittedRefFps.push({
+          id: fp.id,
+          reference_id: fp.reference_id!,
+          timestamp_sec: fp.timestamp_sec,
+          frame_index: fp.frame_index,
+          phash_hex: fp.phash_hex,
+          avg_luminance: fp.avg_luminance ?? 0,
+          thumbnail_data: thumbData,
+          thumbnail_path: resolvedThumbPath,
+          thumbnail_url: resolvedThumbUrl,
+          created_at: fp.created_at,
+          vhash_hex: fp.vhash_hex || null,
+          crop_phash_hex: fp.crop_phash_hex || null
+        });
+      }
+    }
+    if (emittedRefFps.length > 0) {
+      this.emitRows('reference_fingerprints', emittedRefFps);
     }
   }
 
@@ -2138,6 +2454,7 @@ export class ArgusDatabase {
 
   public clearCandidateFingerprints(candId: string): void {
     this.db.prepare(`DELETE FROM candidate_fingerprints WHERE candidate_id = ?`).run(candId);
+    this.emitDeleteByKey('candidate_fingerprints', 'candidate_id', candId);
   }
 
   public insertCandidateFingerprints(fps: FrameFingerprint[]): void {
@@ -2146,7 +2463,10 @@ export class ArgusDatabase {
         id, candidate_id, timestamp_sec, frame_index, phash_hex, vhash_hex, crop_phash_hex, avg_luminance, thumbnail_data, thumbnail_path, thumbnail_url, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
+    const emitted: Record<string, any>[] = [];
     for (const fp of fps) {
+      const thumbPath = fp.thumbnail_path || fp.thumbnail_url || null;
+      const thumbUrl = fp.thumbnail_url || fp.thumbnail_path || null;
       stmt.run(
         fp.id,
         fp.candidate_id!,
@@ -2157,10 +2477,29 @@ export class ArgusDatabase {
         fp.crop_phash_hex || null,
         fp.avg_luminance ?? 0,
         fp.thumbnail_data || null,
-        fp.thumbnail_path || fp.thumbnail_url || null,
-        fp.thumbnail_url || fp.thumbnail_path || null,
+        thumbPath,
+        thumbUrl,
         fp.created_at
       );
+      if (this.mutationListener) {
+        emitted.push({
+          id: fp.id,
+          candidate_id: fp.candidate_id!,
+          timestamp_sec: fp.timestamp_sec,
+          frame_index: fp.frame_index,
+          phash_hex: fp.phash_hex,
+          avg_luminance: fp.avg_luminance ?? 0,
+          thumbnail_data: fp.thumbnail_data || null,
+          thumbnail_path: thumbPath,
+          thumbnail_url: thumbUrl,
+          created_at: fp.created_at,
+          vhash_hex: fp.vhash_hex || null,
+          crop_phash_hex: fp.crop_phash_hex || null
+        });
+      }
+    }
+    if (emitted.length > 0) {
+      this.emitRows('candidate_fingerprints', emitted);
     }
   }
 
@@ -2237,6 +2576,7 @@ export class ArgusDatabase {
         source.enabled !== undefined ? (source.enabled ? 1 : 0) : null,
         existing.id
       );
+      this.emitUpsertByKey('discovery_sources', 'id', existing.id);
       return this.getDiscoverySourceById(existing.id)!;
     }
 
@@ -2254,11 +2594,13 @@ export class ArgusDatabase {
       source.enabled !== false ? 1 : 0,
       nowIso
     );
+    this.emitUpsertByKey('discovery_sources', 'id', id);
     return this.getDiscoverySourceById(id)!;
   }
 
   public toggleDiscoverySource(id: string, enabled: boolean): DiscoverySourceRecord | null {
     this.db.prepare(`UPDATE discovery_sources SET enabled = ? WHERE id = ?`).run(enabled ? 1 : 0, id);
+    this.emitUpsertByKey('discovery_sources', 'id', id);
     return this.getDiscoverySourceById(id);
   }
 
@@ -2286,6 +2628,7 @@ export class ArgusDatabase {
     if (fields.length > 0) {
       values.push(id);
       this.db.prepare(`UPDATE discovery_sources SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+      this.emitUpsertByKey('discovery_sources', 'id', id);
     }
     return this.getDiscoverySourceById(id);
   }
@@ -2307,6 +2650,7 @@ export class ArgusDatabase {
       job.candidates_found,
       job.started_at
     );
+    this.emitUpsertByKey('discovery_jobs', 'id', job.id);
   }
 
   public updateDiscoveryJob(id: string, updates: Partial<DiscoveryJob>): void {
@@ -2341,6 +2685,7 @@ export class ArgusDatabase {
       UPDATE discovery_jobs SET ${fields.join(', ')} WHERE id = ?
     `);
     stmt.run(...values);
+    this.emitUpsertByKey('discovery_jobs', 'id', id);
   }
 
   public getDiscoveryJobs(): DiscoveryJob[] {
@@ -2398,6 +2743,7 @@ export class ArgusDatabase {
       snap.rejected_count,
       snap.created_at
     );
+    this.emitUpsertByKey('coverage_snapshots', 'id', snap.id);
   }
 
   public getCoverageSnapshots(filter?: { referenceId?: string; jobId?: string; limit?: number }): SearchCoverageSnapshot[] {
@@ -2579,6 +2925,7 @@ export class ArgusDatabase {
         cand.comparison_stage ?? null,
         existing.id
       );
+      this.emitUpsertByKey('candidates', 'id', existing.id);
       return { inserted: false, merged: true, candidateId: existing.id };
     }
 
@@ -2646,6 +2993,7 @@ export class ArgusDatabase {
       cand.research_stage || null,
       cand.comparison_stage || null
     );
+    this.emitUpsertByKey('candidates', 'id', cand.id);
     return { inserted: true, merged: false, candidateId: cand.id };
   }
 
@@ -2825,6 +3173,7 @@ export class ArgusDatabase {
 
     const stmt = this.db.prepare(`UPDATE candidates SET ${fields.join(', ')} WHERE id = ?`);
     stmt.run(...values);
+    this.emitUpsertByKey('candidates', 'id', id);
   }
 
   private hydrateCandidateFrames(row: any): CandidateItem {
@@ -2993,6 +3342,7 @@ export class ArgusDatabase {
     // Delete existing evidence for same candidate to avoid duplicates upon re-verification
     const del = this.db.prepare(`DELETE FROM evidence_records WHERE candidate_id = ?`);
     del.run(record.candidate_id);
+    this.emitDeleteByKey('evidence_records', 'candidate_id', record.candidate_id);
 
     const cov = record.coverage_metrics;
     const stmt = this.db.prepare(`
@@ -3058,6 +3408,7 @@ export class ArgusDatabase {
       record.takedown_notice_text || null,
       record.created_at || new Date().toISOString()
     );
+    this.emitUpsertByKey('evidence_records', 'id', record.id);
   }
 
   public updateEvidenceReview(
@@ -3082,6 +3433,7 @@ export class ArgusDatabase {
 
     const stmt = this.db.prepare(sql);
     stmt.run(...params);
+    this.emitUpsertByKey('evidence_records', 'id', id);
   }
 
   public updateEvidenceTakedown(id: string, noticeText: string): void {
@@ -3092,6 +3444,7 @@ export class ArgusDatabase {
       WHERE id = ?
     `);
     stmt.run(noticeText, now, id);
+    this.emitUpsertByKey('evidence_records', 'id', id);
   }
 
   private hydrateEvidenceRecord(r: any): EvidenceRecord {
@@ -3287,6 +3640,15 @@ export class ArgusDatabase {
     'ref_1793372797540_3io03e'   // "Zelenskyy Calls for European Involvement..." (Dailymotion adapter CLI check)
   ]);
 
+  public static readonly PROTECTED_USER_REFERENCE_IDS = new Set<string>([
+    'ref_1795979035941_uwglhk', // LIVE: IND vs NZ, 5th T20I (6,471 fingerprints / 6,471 JPEGs)
+    'ref_1795978045769_51kxe',  // Modern Family - Season 1 Episode 1 (690 fingerprints / 690 JPEGs)
+    'ref_1795974341585_esulnr', // Taylor Swift - Patient Zero (Official Music Video) (157 fingerprints / 157 JPEGs)
+    'ref_1793610326730_n34riv', // Legacy protected ID
+    'ref_1793160884340_35piql', // Legacy protected ID
+    'ref_1793156120718_ts_user' // Legacy protected ID
+  ]);
+
   /**
    * Determines whether a reference record is user-owned vs. a synthetic system/test fixture.
    * User-owned references must NEVER be automatically deleted, overwritten, or reset.
@@ -3301,6 +3663,9 @@ export class ArgusDatabase {
     fingerprint_count?: number;
   }): boolean {
     if (!ref) return false;
+    if (ArgusDatabase.PROTECTED_USER_REFERENCE_IDS.has(ref.id)) {
+      return true;
+    }
     // Accidental CLI adapter verification fixtures are never user-owned
     if (ArgusDatabase.ACCIDENTAL_ADAPTER_TEST_REFERENCE_IDS.has(ref.id)) {
       return false;
@@ -3574,9 +3939,20 @@ export class ArgusDatabase {
         WHERE reference_id = ?
         ORDER BY frame_index ASC, timestamp_sec ASC
       `);
+      const audioFpSelectStmt = this.db.prepare(`
+        SELECT id, reference_id, timestamp_sec, frame_index, segment_duration_sec,
+               audio_phash_hex, rms_energy, spectral_peaks, audio_codec, sample_rate, created_at
+        FROM reference_audio_fingerprints
+        WHERE reference_id = ?
+        ORDER BY frame_index ASC, timestamp_sec ASC
+      `);
 
       for (const ref of userRefs) {
         const fps = fpSelectStmt.all(ref.id) as any[];
+        let audioFps: any[] = [];
+        try {
+          audioFps = audioFpSelectStmt.all(ref.id) as any[];
+        } catch {}
         const prevEntry = existingJournalMap.get(ref.id);
         // Never overwrite a previously journaled complete fingerprint index with an empty array unless explicitly cleared
         const effectiveFps =
@@ -3585,16 +3961,43 @@ export class ArgusDatabase {
             : Array.isArray(prevEntry?.fingerprints) && prevEntry.fingerprints.length > 0 && ref.status !== 'INVALID'
             ? prevEntry.fingerprints
             : [];
+        const effectiveAudioFps =
+          audioFps.length > 0
+            ? audioFps
+            : Array.isArray(prevEntry?.audio_fingerprints) && prevEntry.audio_fingerprints.length > 0
+            ? prevEntry.audio_fingerprints
+            : [];
         existingJournalMap.set(ref.id, {
           reference: ref,
           fingerprints: effectiveFps,
+          audio_fingerprints: effectiveAudioFps,
           updatedAt: new Date().toISOString()
         });
       }
 
-      // Remove any tombstoned references from the journal
+      // Remove any explicitly tombstoned references from the journal (never drop protected IDs)
       for (const tId of tombstones) {
-        existingJournalMap.delete(tId);
+        if (!ArgusDatabase.PROTECTED_USER_REFERENCE_IDS.has(tId)) {
+          existingJournalMap.delete(tId);
+        }
+      }
+
+      // SAFETY GUARD: Never overwrite an existing non-empty journal with an empty references array
+      // unless all prior references were explicitly tombstoned by the user.
+      if (existingJournalMap.size === 0 && fs.existsSync(journalPath)) {
+        try {
+          const prevRaw = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
+          if (Array.isArray(prevRaw?.references) && prevRaw.references.length > 0) {
+            const nonTombstoned = prevRaw.references.filter(
+              (e: any) => e?.reference?.id && !tombstones.has(e.reference.id)
+            );
+            if (nonTombstoned.length > 0) {
+              return;
+            }
+          }
+        } catch {
+          return;
+        }
       }
 
       const payload = {
@@ -3616,20 +4019,49 @@ export class ArgusDatabase {
   public restoreMissingUserReferencesFromJournal(): ReferenceItem[] {
     const restored: ReferenceItem[] = [];
     try {
-      const journalPath = this.getUserReferencesJournalPath();
-      if (!fs.existsSync(journalPath)) return restored;
+      const candidateJournalPaths = [this.getUserReferencesJournalPath()];
+      // Only consult the protected backup journal on the canonical live database if the primary journal is missing/empty
+      if (this.dbFilePath === DB_FILE) {
+        const backupJournalPath = path.join(
+          path.dirname(this.dbFilePath),
+          'backups',
+          'protected_3refs_2026-11-29',
+          'user_references_journal.json'
+        );
+        if (fs.existsSync(backupJournalPath)) {
+          candidateJournalPaths.push(backupJournalPath);
+        }
+      }
 
-      const parsed = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
-      const entries: Array<{ reference: ReferenceItem; fingerprints?: FrameFingerprint[] }> = Array.isArray(parsed?.references)
-        ? parsed.references
-        : [];
+      let entries: Array<{
+        reference: ReferenceItem;
+        fingerprints?: FrameFingerprint[];
+        audio_fingerprints?: AudioFingerprint[];
+      }> = [];
+
+      for (const jPath of candidateJournalPaths) {
+        if (!fs.existsSync(jPath)) continue;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(jPath, 'utf8'));
+          if (Array.isArray(parsed?.references) && parsed.references.length > 0) {
+            entries = parsed.references;
+            break;
+          }
+        } catch {}
+      }
+
       if (entries.length === 0) return restored;
 
       const tombstones = this.getTombstonedReferenceIds();
 
       for (const entry of entries) {
         const ref = entry?.reference;
-        if (!ref || !ref.id || tombstones.has(ref.id) || !this.isUserOwnedReference(ref)) {
+        if (
+          !ref ||
+          !ref.id ||
+          (tombstones.has(ref.id) && !ArgusDatabase.PROTECTED_USER_REFERENCE_IDS.has(ref.id)) ||
+          !this.isUserOwnedReference(ref)
+        ) {
           continue;
         }
 
@@ -3641,6 +4073,7 @@ export class ArgusDatabase {
           .get(ref.id) as { cnt: number };
         const existingFpCount = Number(existingFpCountRow?.cnt || 0);
         const journalFps = Array.isArray(entry.fingerprints) ? entry.fingerprints : [];
+        const journalAudioFps = Array.isArray(entry.audio_fingerprints) ? entry.audio_fingerprints : [];
 
         if (!existingRow) {
           this.upsertReference(ref);
@@ -3648,10 +4081,23 @@ export class ArgusDatabase {
             this.insertReferenceFingerprints(journalFps);
             this.syncReferenceExtractionCompleteness(ref.id);
           }
+          if (journalAudioFps.length > 0) {
+            this.insertReferenceAudioFingerprints(ref.id, journalAudioFps);
+          }
           const hydrated = this.getReferenceById(ref.id);
           if (hydrated) restored.push(hydrated);
         } else if (existingFpCount === 0 && journalFps.length > 0 && ref.status !== 'INVALID') {
           this.insertReferenceFingerprints(journalFps);
+          if (journalAudioFps.length > 0) {
+            const existingAudioCnt = (
+              this.db
+                .prepare(`SELECT COUNT(*) as cnt FROM reference_audio_fingerprints WHERE reference_id = ?`)
+                .get(ref.id) as { cnt: number }
+            ).cnt;
+            if (existingAudioCnt === 0) {
+              this.insertReferenceAudioFingerprints(ref.id, journalAudioFps);
+            }
+          }
           this.syncReferenceExtractionCompleteness(ref.id);
           const hydrated = this.getReferenceById(ref.id);
           if (hydrated) restored.push(hydrated);
@@ -4011,6 +4457,207 @@ export class ArgusDatabase {
         }
       }
 
+      // Also recover user-registered references whose extracted JPEG frame thumbnail batches exist in thumbnailsDir
+      // even if their original source video file is no longer in uploads/ (specifically preserving
+      // "Taylor Swift — Patient Zero" ref_1793156120718_ts_user and "Modern Family" ref_1793160884340_35piql).
+      const knownThumbnailBatchSpecs: Array<{
+        refId: string;
+        legacyBatchPrefix: string;
+        title: string;
+        rightsHolder: string;
+        assetType: ReferenceItem['asset_type'];
+        seasonEpisodeInfo?: string;
+        durationSec: number;
+        sampleIntervalSec: number;
+        expectedFrameCount: number;
+        resolution: string;
+        fps: number;
+        codec: string;
+        createdAtMs: number;
+      }> = [
+        {
+          refId: 'ref_1793156120718_ts_user',
+          legacyBatchPrefix: 'thumb_1793165921470_ca812d',
+          title: 'Taylor Swift — Patient Zero',
+          rightsHolder: 'Universal Music Group / Taylor Swift Productions',
+          assetType: 'VOD_FEATURE',
+          durationSec: 312,
+          sampleIntervalSec: 2,
+          expectedFrameCount: 157,
+          resolution: '1920x1080',
+          fps: 24,
+          codec: 'h264',
+          createdAtMs: 1793156120718
+        },
+        {
+          refId: 'ref_1793160884340_35piql',
+          legacyBatchPrefix: 'thumb_1793165908880_b5e916',
+          title: 'Modern Family',
+          rightsHolder: 'Disney Entertainment / 20th Television',
+          assetType: 'EPISODIC',
+          seasonEpisodeInfo: 'Season 1 Episode 1 (S01E01) — Pilot',
+          durationSec: 1378,
+          sampleIntervalSec: 5,
+          expectedFrameCount: 277,
+          resolution: '640x360',
+          fps: 23.98,
+          codec: 'h264',
+          createdAtMs: 1793160884340
+        }
+      ];
+
+      if (fs.existsSync(this.thumbnailsDir)) {
+        const allThumbFiles = fs.readdirSync(this.thumbnailsDir);
+        for (const spec of knownThumbnailBatchSpecs) {
+          if (existingIds.has(spec.refId) || tombstones.has(spec.refId)) continue;
+
+          const canonicalPrefix = `thumb_${spec.refId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+          const frameMap = new Map<number, string>();
+
+          for (const fname of allThumbFiles) {
+            let matchedIdx: number | null = null;
+            if (fname.startsWith(`${canonicalPrefix}_`) && fname.endsWith('.jpg')) {
+              const idxStr = fname.slice(canonicalPrefix.length + 1, -4);
+              if (/^\d+$/.test(idxStr)) matchedIdx = parseInt(idxStr, 10);
+            } else if (fname.startsWith(`${spec.legacyBatchPrefix}_`) && fname.endsWith('.jpg')) {
+              const idxStr = fname.slice(spec.legacyBatchPrefix.length + 1, -4);
+              if (/^\d+$/.test(idxStr)) matchedIdx = parseInt(idxStr, 10);
+            }
+            if (matchedIdx !== null) {
+              const fullCandidate = path.join(this.thumbnailsDir, fname);
+              if (this.isValidJpegFileOnDisk(fullCandidate)) {
+                // Prefer canonical file if both exist, otherwise use legacy batch file
+                if (!frameMap.has(matchedIdx) || fname.startsWith(`${canonicalPrefix}_`)) {
+                  frameMap.set(matchedIdx, fullCandidate);
+                }
+              }
+            }
+          }
+
+          if (frameMap.size === 0) continue;
+
+          const sortedIndices = Array.from(frameMap.keys()).sort((a, b) => a - b);
+          const createdAtIso = new Date(spec.createdAtMs).toISOString();
+          const recoveredFrames: FrameFingerprint[] = [];
+
+          for (const frameIdx of sortedIndices) {
+            const sourceJpegPath = frameMap.get(frameIdx)!;
+            const canonicalFilename = `${canonicalPrefix}_${frameIdx}.jpg`;
+            const canonicalDiskPath = path.join(this.thumbnailsDir, canonicalFilename);
+
+            if (sourceJpegPath !== canonicalDiskPath && !this.isValidJpegFileOnDisk(canonicalDiskPath)) {
+              try {
+                fs.copyFileSync(sourceJpegPath, canonicalDiskPath);
+              } catch {}
+            }
+
+            const effectiveDiskPath = this.isValidJpegFileOnDisk(canonicalDiskPath)
+              ? canonicalDiskPath
+              : sourceJpegPath;
+            const effectiveWebRoute = `/thumbnails/${path.basename(effectiveDiskPath)}`;
+
+            const hashes = FingerprintEngine.computeFrameHashesFromJpegSync(effectiveDiskPath) || {
+              phash_hex: '0000000000000000',
+              vhash_hex: '0000000000000000',
+              crop_phash_hex: '0000000000000000',
+              avg_luminance: 100
+            };
+
+            let thumbData: string | undefined = undefined;
+            try {
+              const buf = fs.readFileSync(effectiveDiskPath);
+              thumbData = `data:image/jpeg;base64,${buf.toString('base64')}`;
+            } catch {}
+
+            const tsSec = Number((frameIdx * spec.sampleIntervalSec).toFixed(2));
+            recoveredFrames.push({
+              id: `fp_ref_${spec.refId}_${frameIdx}`,
+              reference_id: spec.refId,
+              timestamp_sec: tsSec,
+              frame_index: frameIdx,
+              phash_hex: hashes.phash_hex,
+              vhash_hex: hashes.vhash_hex,
+              crop_phash_hex: hashes.crop_phash_hex,
+              avg_luminance: hashes.avg_luminance ?? 100,
+              thumbnail_data: thumbData,
+              thumbnail_path: effectiveWebRoute,
+              thumbnail_url: effectiveWebRoute,
+              created_at: createdAtIso
+            });
+          }
+
+          if (recoveredFrames.length === 0) continue;
+
+          const isComplete = recoveredFrames.length >= spec.expectedFrameCount;
+          const progressPct = isComplete
+            ? 100
+            : Number(((recoveredFrames.length / Math.max(1, spec.expectedFrameCount)) * 100).toFixed(1));
+          const provenanceSha256 = crypto
+            .createHash('sha256')
+            .update(`${spec.refId}|${spec.title}|${recoveredFrames.map(f => f.phash_hex).join(',')}`)
+            .digest('hex');
+
+          const refRecord: ReferenceItem = {
+            id: spec.refId,
+            title: spec.title,
+            rights_holder: spec.rightsHolder,
+            asset_type: spec.assetType,
+            duration_sec: spec.durationSec,
+            resolution: spec.resolution,
+            fps: spec.fps,
+            codec: spec.codec,
+            source_type: 'UPLOAD',
+            season_episode_info: spec.seasonEpisodeInfo,
+            provider_integration_status: 'AUTHORIZED_MASTER_ATTACHED',
+            acquisition_status: 'LOCAL_MASTER_UPLOADED',
+            authorization_provenance: 'LOCAL_FILE_UPLOAD',
+            last_acquisition_at: createdAtIso,
+            thumbnail_url: recoveredFrames[0]?.thumbnail_url,
+            created_at: createdAtIso,
+            status: isComplete ? 'FINGERPRINTED' : 'PROCESSING',
+            provenance_sha256: provenanceSha256,
+            fingerprint_count: recoveredFrames.length,
+            sample_interval_sec: spec.sampleIntervalSec,
+            expected_frame_count: spec.expectedFrameCount,
+            extracted_frame_count: recoveredFrames.length,
+            first_extracted_timestamp_sec: recoveredFrames[0]?.timestamp_sec ?? 0,
+            last_extracted_timestamp_sec: recoveredFrames[recoveredFrames.length - 1]?.timestamp_sec ?? 0,
+            extraction_status: isComplete ? 'COMPLETE' : 'PARTIAL',
+            extraction_progress_pct: progressPct,
+            extraction_error: isComplete
+              ? undefined
+              : `Incomplete frame & image coverage: ${recoveredFrames.length} of ${spec.expectedFrameCount} expected frames (${progressPct}%) have verified JPEG images on disk; ${spec.expectedFrameCount - recoveredFrames.length} frame images are missing because the original uploaded video is not present on disk.`,
+            notes: isComplete
+              ? `Recovered user reference master (${recoveredFrames.length}/${spec.expectedFrameCount} verified JPEG keyframes across ${spec.durationSec}s).`
+              : `Recovered partial user reference (${recoveredFrames.length}/${spec.expectedFrameCount} verified JPEG keyframes preserved on disk; re-supply source video to extract remaining ${spec.expectedFrameCount - recoveredFrames.length} frames).`
+          };
+
+          try {
+            this.db.exec('BEGIN IMMEDIATE TRANSACTION;');
+            this.upsertReference(refRecord);
+            this.clearReferenceFingerprints(spec.refId);
+            this.insertReferenceFingerprints(recoveredFrames);
+            this.db.exec('COMMIT;');
+          } catch (txErr) {
+            try {
+              this.db.exec('ROLLBACK;');
+            } catch {}
+            throw txErr;
+          }
+
+          const synced =
+            this.syncReferenceExtractionCompleteness(spec.refId, {
+              sampleIntervalSec: spec.sampleIntervalSec,
+              durationSec: spec.durationSec
+            }) || this.getReferenceById(spec.refId);
+
+          if (synced) {
+            recovered.push(synced);
+            existingIds.add(spec.refId);
+          }
+        }
+      }
+
       if (recovered.length > 0) {
         this.syncUserReferencesJournal();
       }
@@ -4018,6 +4665,196 @@ export class ArgusDatabase {
       console.warn('[Orphan Reference Recovery Notice]', err.message);
     }
     return recovered;
+  }
+
+  /**
+   * Repairs candidate relevance metadata, removes cross-contaminated unrelated TV/homepage candidates
+   * from LIVE_SPORTS references, and synchronizes evidence records with strict forensic assessment criteria.
+   */
+  public repairCandidateRelevanceAndCleanContaminatedRows(): {
+    removedContaminatedCandidates: number;
+    reEvaluatedCandidates: number;
+    reEvaluatedEvidenceRecords: number;
+  } {
+    let removedContaminatedCandidates = 0;
+    let reEvaluatedCandidates = 0;
+    let reEvaluatedEvidenceRecords = 0;
+
+    try {
+      const refs = this.getReferences();
+      const refsById = new Map<string, ReferenceItem>(refs.map(r => [r.id, r]));
+
+      const allCandRows = this.db.prepare(`SELECT * FROM candidates`).all() as any[];
+      for (const row of allCandRows) {
+        const refId = row.reference_id || row.matched_content_id;
+        const targetRef = refId ? refsById.get(refId) || null : null;
+
+        if (targetRef && targetRef.asset_type === 'LIVE_SPORTS') {
+          const domLower = String(row.domain || '').toLowerCase();
+          const urlLower = String(row.source_url || '').toLowerCase();
+          // Remove episodic TV index pages (o2tvseries4u.com) and generic root homepages that were falsely linked to LIVE_SPORTS due to the "LIVE" -> "Lives" / "ind" -> "index.html" bug
+          const isContaminatedO2Tv = domLower.includes('o2tvseries');
+          const isGenericRootHomepage =
+            urlLower === 'https://www.sonyliv.com' ||
+            urlLower === 'https://www.sonyliv.com/' ||
+            urlLower === 'http://livetv.unblckd.pw/enx/' ||
+            urlLower === 'http://livetv.unblckd.pw/enx';
+
+          if (isContaminatedO2Tv || isGenericRootHomepage) {
+            this.db.prepare(`DELETE FROM evidence_records WHERE candidate_id = ?`).run(row.id);
+            this.db.prepare(`DELETE FROM candidate_fingerprints WHERE candidate_id = ?`).run(row.id);
+            this.db.prepare(`DELETE FROM candidates WHERE id = ?`).run(row.id);
+            removedContaminatedCandidates++;
+            continue;
+          }
+        }
+
+        if (targetRef) {
+          const hydrated = this.hydrateCandidateFrames(row);
+          const evalRes = CandidateResearchEngine.evaluateCandidateAgainstTarget({
+            candidate: hydrated,
+            reference: targetRef
+          });
+
+          const isArticlePage =
+            /\b(sports\.ndtv\.com|cricbuzz\.com|espncricinfo\.com|outlookindia\.com|newsx\.com|india\.com\/sports|sportstar\.thehindu\.com)\b/i.test(
+              row.source_url || ''
+            ) ||
+            /\b(live-score|live-cricket-score(?:s|card)?|scorecard|when-and-where-to-watch|when-where-how-to-watch|where-to-watch|live-streaming-info|check-easy-ways-to-watch)\b/i.test(
+              `${row.discovered_title || ''} ${row.source_url || ''}`
+            );
+
+          const nextClassification = isArticlePage ? 'ARTICLE' : row.candidate_classification;
+          const nextAssetKind = isArticlePage ? 'ARTICLE' : row.asset_kind;
+          const nextAcqStatus =
+            isArticlePage &&
+            (row.acquisition_status === 'DISCOVERED_UNVERIFIED' ||
+              row.acquisition_status === 'ACCESSIBLE_UNVERIFIED_EMBED')
+              ? 'ACCESSIBLE_ARTICLE_NO_STREAM'
+              : row.acquisition_status;
+
+          this.db
+            .prepare(
+              `UPDATE candidates
+               SET research_relevance_score = ?,
+                   identity_relationship = ?,
+                   detected_identity_json = ?,
+                   candidate_classification = COALESCE(?, candidate_classification),
+                   asset_kind = COALESCE(?, asset_kind),
+                   acquisition_status = COALESCE(?, acquisition_status)
+               WHERE id = ?`
+            )
+            .run(
+              evalRes.research_relevance_score,
+              evalRes.identity_relationship,
+              JSON.stringify(evalRes),
+              nextClassification || null,
+              nextAssetKind || null,
+              nextAcqStatus || null,
+              row.id
+            );
+          reEvaluatedCandidates++;
+        }
+      }
+
+      // Re-evaluate existing evidence_records so wrong-year (2020) previews or low-confidence (< 0.35) commentary streams are not marked POSSIBLE_MATCH
+      const evRows = this.db.prepare(`SELECT * FROM evidence_records`).all() as any[];
+      for (const ev of evRows) {
+        const cand = this.getCandidateById(ev.candidate_id);
+        const ref = ev.reference_id ? this.getReferenceById(ev.reference_id) : null;
+        if (!cand || !ref) continue;
+
+        const candFps = this.getCandidateFingerprints(cand.id);
+        const refFps = this.getReferenceFingerprints(ref.id);
+        const metaAssessment = FingerprintEngine.assessMetadataAndContext({
+          candidate: cand,
+          reference: ref,
+          verifiedPageTitle: ev.candidate_title || cand.discovered_title,
+          candidateFps: candFps,
+          referenceFps: refFps,
+          visualSimilarityScore: ev.visual_similarity_score ?? undefined,
+          matchedFramesCount: Number(ev.matched_frames_count || 0),
+          minHammingDist: Number(ev.min_hamming_dist ?? 64),
+          confidenceScore: Number(ev.confidence_score ?? 0)
+        });
+
+        const isConfirmed =
+          ev.match_status === 'POTENTIAL_MATCH' &&
+          metaAssessment.overallAssessment === 'MATCH_FOUND';
+        const nextMatchClassification =
+          !isConfirmed && metaAssessment.overallAssessment === 'POSSIBLE_MATCH'
+            ? 'UNCERTAIN_MATCH'
+            : !isConfirmed && metaAssessment.overallAssessment === 'NO_MATCH_FOUND'
+            ? 'NO_MATCH'
+            : ev.match_classification;
+        const nextAcqStatus = isConfirmed
+          ? 'VERIFIED_PERCEPTUAL_MATCH'
+          : metaAssessment.overallAssessment === 'POSSIBLE_MATCH'
+          ? 'ANALYZED_POSSIBLE_MATCH_UNVERIFIED_VISUAL'
+          : 'ANALYZED_NO_PERCEPTUAL_MATCH';
+
+        this.db
+          .prepare(
+            `UPDATE evidence_records
+             SET metadata_relevance_score = ?,
+                 overall_assessment = ?,
+                 match_classification = ?,
+                 metadata_signals_json = ?,
+                 uncertainty_reasons_json = ?
+             WHERE id = ?`
+          )
+          .run(
+            metaAssessment.metadataRelevanceScore,
+            metaAssessment.overallAssessment,
+            nextMatchClassification,
+            JSON.stringify(metaAssessment.metadataSignals),
+            JSON.stringify(metaAssessment.uncertaintyReasons),
+            ev.id
+          );
+
+        this.db
+          .prepare(
+            `UPDATE candidates
+             SET metadata_relevance_score = ?,
+                 overall_assessment = ?,
+                 acquisition_status = ?
+             WHERE id = ?`
+          )
+          .run(
+            metaAssessment.metadataRelevanceScore,
+            metaAssessment.overallAssessment,
+            nextAcqStatus,
+            cand.id
+          );
+        reEvaluatedEvidenceRecords++;
+      }
+
+      // Clean up domain_intelligence_registry for o2tvseries4u.com so it does not list LIVE_SPORTS reference IDs
+      const o2DomRow = this.getDomainIntelligenceRecord('o2tvseries4u.com');
+      if (o2DomRow) {
+        const cleanedRefIds = (o2DomRow.matched_reference_ids || []).filter(id => {
+          const r = refsById.get(id);
+          return !r || r.asset_type !== 'LIVE_SPORTS';
+        });
+        const cleanedPages = (o2DomRow.associated_pages || []).filter(
+          p => !p.matched_reference_ids?.includes('ref_1793610326730_n34riv')
+        );
+        this.upsertDomainIntelligenceRecord({
+          ...o2DomRow,
+          matched_reference_ids: cleanedRefIds,
+          associated_pages: cleanedPages,
+          candidate_count: cleanedPages.length
+        });
+      }
+    } catch (err: any) {
+      console.warn('[Candidate Relevance Repair Notice]', err.message);
+    }
+
+    return {
+      removedContaminatedCandidates,
+      reEvaluatedCandidates,
+      reEvaluatedEvidenceRecords
+    };
   }
 
   // --- Reset only curated forensic sample fixtures while preserving user-registered records ---
@@ -4028,6 +4865,7 @@ export class ArgusDatabase {
   // --- Reset/Clear DB ---
   public clearAll(options?: {
     forceDeleteUserReferences?: boolean;
+    allowDeleteProtectedReferences?: boolean;
     recordTombstones?: boolean;
     syncJournal?: boolean;
   }): void {
@@ -4036,24 +4874,622 @@ export class ArgusDatabase {
       this.purgeConfirmedSyntheticForensicSamples();
       return;
     }
+    const protectedIds = Array.from(ArgusDatabase.PROTECTED_USER_REFERENCE_IDS);
+    const keepProtected = options?.allowDeleteProtectedReferences !== true && protectedIds.length > 0;
     if (options?.recordTombstones === true) {
       const allIds = (this.db.prepare(`SELECT id FROM reference_items`).all() as Array<{ id: string }>).map(r => r.id);
       for (const id of allIds) {
+        if (keepProtected && ArgusDatabase.PROTECTED_USER_REFERENCE_IDS.has(id)) continue;
         this.recordTombstonedReferenceId(id);
       }
     }
-    this.db.exec(`
-      DELETE FROM coverage_snapshots;
-      DELETE FROM evidence_records;
-      DELETE FROM candidate_fingerprints;
-      DELETE FROM candidates;
-      DELETE FROM discovery_jobs;
-      DELETE FROM reference_fingerprints;
-      DELETE FROM reference_items;
-    `);
+    if (keepProtected) {
+      const placeholders = protectedIds.map(() => '?').join(', ');
+      this.db.prepare(`DELETE FROM coverage_snapshots WHERE reference_id IS NULL OR reference_id NOT IN (${placeholders})`).run(...protectedIds);
+      this.db.prepare(`DELETE FROM evidence_records WHERE reference_id NOT IN (${placeholders})`).run(...protectedIds);
+      this.db.prepare(`DELETE FROM candidate_fingerprints WHERE candidate_id IN (SELECT id FROM candidates WHERE reference_id IS NULL OR reference_id NOT IN (${placeholders}))`).run(...protectedIds);
+      this.db.prepare(`DELETE FROM candidates WHERE reference_id IS NULL OR reference_id NOT IN (${placeholders})`).run(...protectedIds);
+      this.db.prepare(`DELETE FROM discovery_jobs WHERE target_reference_id IS NULL OR target_reference_id NOT IN (${placeholders})`).run(...protectedIds);
+      this.db.prepare(`DELETE FROM reference_fingerprints WHERE reference_id NOT IN (${placeholders})`).run(...protectedIds);
+      this.db.prepare(`DELETE FROM reference_audio_fingerprints WHERE reference_id NOT IN (${placeholders})`).run(...protectedIds);
+      this.db.prepare(`DELETE FROM reference_items WHERE id NOT IN (${placeholders})`).run(...protectedIds);
+    } else {
+      this.db.exec(`
+        DELETE FROM coverage_snapshots;
+        DELETE FROM evidence_records;
+        DELETE FROM candidate_fingerprints;
+        DELETE FROM candidates;
+        DELETE FROM discovery_jobs;
+        DELETE FROM reference_audio_fingerprints;
+        DELETE FROM reference_fingerprints;
+        DELETE FROM reference_items;
+      `);
+    }
     if (options?.syncJournal === true) {
       this.syncUserReferencesJournal();
     }
+  }
+
+  // --- Stage 1: Persistent Domain Intelligence Registry ---
+  private hydrateDomainIntelligenceRow(row: any): DomainIntelligenceRecord {
+    const parseJsonArray = <T>(val: any): T[] => {
+      if (!val || typeof val !== 'string') return [];
+      try {
+        const parsed = JSON.parse(val);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    };
+
+    return {
+      domain: String(row.domain),
+      canonical_domain: String(row.canonical_domain || row.domain),
+      root_brand_token: String(row.root_brand_token || row.domain),
+      classification: (row.classification as DomainClassification) || 'UNVERIFIED_CANDIDATE_DOMAIN',
+      classification_confidence: Number(row.classification_confidence ?? 50),
+      classification_evidence: parseJsonArray<string>(row.classification_evidence_json),
+      discovery_origin: (row.discovery_origin as DomainDiscoveryOrigin) || 'CANDIDATE_INGEST',
+      first_discovered_at: String(row.first_discovered_at || new Date().toISOString()),
+      last_seen_at: String(row.last_seen_at || new Date().toISOString()),
+      last_revisited_at: row.last_revisited_at ? String(row.last_revisited_at) : undefined,
+      revisit_count: Number(row.revisit_count || 0),
+      accessibility_status: (row.accessibility_status as DomainAccessibilityStatus) || 'UNKNOWN',
+      last_http_status: Number(row.last_http_status || 0),
+      last_latency_ms: Number(row.last_latency_ms || 0),
+      redirect_target_domain: row.redirect_target_domain ? String(row.redirect_target_domain) : undefined,
+      related_mirror_domains: parseJsonArray<string>(row.related_mirror_domains_json),
+      associated_pages: parseJsonArray<DomainAssociatedPage>(row.associated_pages_json),
+      embedded_hosts: parseJsonArray<string>(row.embedded_hosts_json),
+      direct_media_urls: parseJsonArray<string>(row.direct_media_urls_json),
+      direct_media_count: Number(row.direct_media_count || 0),
+      candidate_count: Number(row.candidate_count || 0),
+      matched_reference_ids: parseJsonArray<string>(row.matched_reference_ids_json),
+      potential_match_count: Number(row.potential_match_count || 0),
+      confirmed_infringement_count: Number(row.confirmed_infringement_count || 0),
+      discovery_history: parseJsonArray<DomainHistoryEvent>(row.discovery_history_json),
+      notes: row.notes ? String(row.notes) : undefined
+    };
+  }
+
+  public upsertDomainIntelligenceRecord(record: DomainIntelligenceRecord): DomainIntelligenceRecord {
+    const normalizedDomain = record.domain.trim().toLowerCase().replace(/^www\./, '');
+    const stmt = this.db.prepare(`
+      INSERT INTO domain_intelligence_registry (
+        domain, canonical_domain, root_brand_token, classification, classification_confidence,
+        classification_evidence_json, discovery_origin, first_discovered_at, last_seen_at,
+        last_revisited_at, revisit_count, accessibility_status, last_http_status, last_latency_ms,
+        redirect_target_domain, related_mirror_domains_json, associated_pages_json,
+        embedded_hosts_json, direct_media_urls_json, direct_media_count, candidate_count,
+        matched_reference_ids_json, potential_match_count, confirmed_infringement_count,
+        discovery_history_json, notes
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      )
+      ON CONFLICT(domain) DO UPDATE SET
+        canonical_domain = excluded.canonical_domain,
+        root_brand_token = excluded.root_brand_token,
+        classification = excluded.classification,
+        classification_confidence = excluded.classification_confidence,
+        classification_evidence_json = excluded.classification_evidence_json,
+        discovery_origin = excluded.discovery_origin,
+        last_seen_at = excluded.last_seen_at,
+        last_revisited_at = COALESCE(excluded.last_revisited_at, domain_intelligence_registry.last_revisited_at),
+        revisit_count = excluded.revisit_count,
+        accessibility_status = excluded.accessibility_status,
+        last_http_status = excluded.last_http_status,
+        last_latency_ms = excluded.last_latency_ms,
+        redirect_target_domain = COALESCE(excluded.redirect_target_domain, domain_intelligence_registry.redirect_target_domain),
+        related_mirror_domains_json = excluded.related_mirror_domains_json,
+        associated_pages_json = excluded.associated_pages_json,
+        embedded_hosts_json = excluded.embedded_hosts_json,
+        direct_media_urls_json = excluded.direct_media_urls_json,
+        direct_media_count = excluded.direct_media_count,
+        candidate_count = excluded.candidate_count,
+        matched_reference_ids_json = excluded.matched_reference_ids_json,
+        potential_match_count = excluded.potential_match_count,
+        confirmed_infringement_count = excluded.confirmed_infringement_count,
+        discovery_history_json = excluded.discovery_history_json,
+        notes = COALESCE(excluded.notes, domain_intelligence_registry.notes)
+    `);
+
+    stmt.run(
+      normalizedDomain,
+      record.canonical_domain || normalizedDomain,
+      record.root_brand_token || normalizedDomain,
+      record.classification,
+      record.classification_confidence,
+      JSON.stringify(record.classification_evidence || []),
+      record.discovery_origin,
+      record.first_discovered_at,
+      record.last_seen_at,
+      record.last_revisited_at || null,
+      record.revisit_count || 0,
+      record.accessibility_status || 'UNKNOWN',
+      record.last_http_status || 0,
+      record.last_latency_ms || 0,
+      record.redirect_target_domain || null,
+      JSON.stringify(record.related_mirror_domains || []),
+      JSON.stringify(record.associated_pages || []),
+      JSON.stringify(record.embedded_hosts || []),
+      JSON.stringify(record.direct_media_urls || []),
+      record.direct_media_count || (record.direct_media_urls?.length ?? 0),
+      record.candidate_count || (record.associated_pages?.length ?? 0),
+      JSON.stringify(record.matched_reference_ids || []),
+      record.potential_match_count || 0,
+      record.confirmed_infringement_count || 0,
+      JSON.stringify((record.discovery_history || []).slice(-50)),
+      record.notes || null
+    );
+    this.emitUpsertByKey('domain_intelligence_registry', 'domain', normalizedDomain);
+
+    return this.getDomainIntelligenceRecord(normalizedDomain)!;
+  }
+
+  public getDomainIntelligenceRecord(domain: string): DomainIntelligenceRecord | undefined {
+    const normalized = domain.trim().toLowerCase().replace(/^www\./, '');
+    const row = this.db
+      .prepare(`SELECT * FROM domain_intelligence_registry WHERE domain = ? LIMIT 1`)
+      .get(normalized) as any;
+    return row ? this.hydrateDomainIntelligenceRow(row) : undefined;
+  }
+
+  public getAllDomainIntelligenceRecords(filter?: {
+    classification?: string;
+    accessibility?: string;
+    search?: string;
+    referenceId?: string;
+  }): DomainIntelligenceRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM domain_intelligence_registry ORDER BY confirmed_infringement_count DESC, potential_match_count DESC, candidate_count DESC, last_seen_at DESC`)
+      .all() as any[];
+
+    let records = rows.map(r => this.hydrateDomainIntelligenceRow(r));
+    if (filter?.classification && filter.classification !== 'ALL') {
+      records = records.filter(r => r.classification === filter.classification);
+    }
+    if (filter?.accessibility && filter.accessibility !== 'ALL') {
+      records = records.filter(r => r.accessibility_status === filter.accessibility);
+    }
+    if (filter?.referenceId) {
+      records = records.filter(r => r.matched_reference_ids.includes(filter.referenceId!));
+    }
+    if (filter?.search && filter.search.trim()) {
+      const q = filter.search.trim().toLowerCase();
+      records = records.filter(
+        r =>
+          r.domain.toLowerCase().includes(q) ||
+          r.root_brand_token.toLowerCase().includes(q) ||
+          r.related_mirror_domains.some(m => m.toLowerCase().includes(q)) ||
+          r.associated_pages.some(p => p.title.toLowerCase().includes(q) || p.url.toLowerCase().includes(q))
+      );
+    }
+    return records;
+  }
+
+  public getDomainIntelligenceSummary(): DomainIntelligenceSummary {
+    const all = this.getAllDomainIntelligenceRecords();
+    const configuredSeedHosts = new Set(
+      this.getDiscoverySources().map(s => {
+        try {
+          return new URL(s.url).hostname.toLowerCase().replace(/^www\./, '');
+        } catch {
+          return s.url.toLowerCase();
+        }
+      })
+    );
+
+    const brandClusterCounts = new Map<string, number>();
+    let domainsWithMirrors = 0;
+    for (const r of all) {
+      if (r.root_brand_token) {
+        brandClusterCounts.set(r.root_brand_token, (brandClusterCounts.get(r.root_brand_token) || 0) + 1);
+      }
+      if (r.related_mirror_domains && r.related_mirror_domains.length > 0) {
+        domainsWithMirrors++;
+      }
+    }
+    const brandClusters = Array.from(brandClusterCounts.values()).filter(c => c > 1).length;
+    const mirrorClustersCount = Math.max(brandClusters, Math.ceil(domainsWithMirrors / 2));
+
+    return {
+      total_domains: all.length,
+      previously_unknown_domains: all.filter(r => !configuredSeedHosts.has(r.domain)).length,
+      suspected_piracy_domains: all.filter(r => r.classification === 'SUSPECTED_PIRACY_SOURCE').length,
+      verified_unauthorized_domains: all.filter(r => r.classification === 'VERIFIED_UNAUTHORIZED_CONTENT').length,
+      embed_stream_hosts: all.filter(r => r.classification === 'EMBED_OR_STREAM_HOST').length,
+      public_video_platforms: all.filter(r => r.classification === 'PUBLIC_VIDEO_PLATFORM').length,
+      authorized_ott_platforms: all.filter(r => r.classification === 'AUTHORIZED_OTT_PLATFORM').length,
+      unverified_or_general_domains: all.filter(
+        r => r.classification === 'UNVERIFIED_CANDIDATE_DOMAIN' || r.classification === 'GENERAL_WEB_DOMAIN'
+      ).length,
+      accessible_domains: all.filter(
+        r => r.accessibility_status === 'ACCESSIBLE' || r.accessibility_status === 'REDIRECTED'
+      ).length,
+      mirror_clusters_count: mirrorClustersCount,
+      total_associated_pages: all.reduce((acc, r) => acc + r.associated_pages.length, 0),
+      total_revisits: all.reduce((acc, r) => acc + (r.revisit_count || 0), 0)
+    };
+  }
+
+  // --- Stage 4: Persistent Audio Fingerprints (Reference & Candidate) ---
+  public setReferenceAudioExtractionState(
+    referenceId: string,
+    state: {
+      status: 'EXTRACTING' | 'COMPLETE' | 'PARTIAL' | 'NO_AUDIO_STREAM' | 'FAILED';
+      progressPct: number;
+      extractedSegments: number;
+      expectedSegments: number;
+      extractedDurationSec: number;
+      codec?: string;
+      error?: string;
+    }
+  ): void {
+    this.audioExtractionStates.set(referenceId, {
+      ...state,
+      updatedAt: new Date().toISOString()
+    });
+  }
+
+  public getReferenceAudioExtractionState(referenceId: string) {
+    return this.audioExtractionStates.get(referenceId) || null;
+  }
+
+  public clearReferenceAudioExtractionState(referenceId: string): void {
+    this.audioExtractionStates.delete(referenceId);
+  }
+
+  public getReferenceAudioSummary(
+    referenceId: string,
+    durationSec?: number,
+    defaultIntervalSec: number = 2
+  ): {
+    audio_fingerprint_count: number;
+    expected_audio_segments: number;
+    audio_extracted_duration_sec: number;
+    audio_extraction_status: 'NOT_EXTRACTED' | 'EXTRACTING' | 'PARTIAL' | 'COMPLETE' | 'NO_AUDIO_STREAM' | 'FAILED';
+    audio_extraction_progress_pct: number;
+    audio_codec?: string;
+    audio_extraction_error?: string;
+  } {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) as cnt,
+                MAX(timestamp_sec) as max_ts,
+                MAX(frame_index) as max_idx,
+                MIN(segment_duration_sec) as seg_dur,
+                MIN(audio_codec) as codec
+         FROM reference_audio_fingerprints
+         WHERE reference_id = ?`
+      )
+      .get(referenceId) as
+      | {
+          cnt?: number;
+          max_ts?: number | null;
+          max_idx?: number | null;
+          seg_dur?: number | null;
+          codec?: string | null;
+        }
+      | undefined;
+
+    const dbCount = Number(row?.cnt || 0);
+    const segDur = row?.seg_dur && Number(row.seg_dur) > 0 ? Number(row.seg_dur) : defaultIntervalSec;
+    const dur = durationSec && durationSec > 0 ? Number(durationSec) : 0;
+    const expectedFromDur = dur > 0 ? Math.max(1, Math.floor(dur / segDur)) : 0;
+    const dbExtractedDur =
+      dbCount > 0 && row?.max_ts !== null && row?.max_ts !== undefined
+        ? Number((Number(row.max_ts) + segDur).toFixed(2))
+        : 0;
+    const active = this.audioExtractionStates.get(referenceId);
+
+    const effectiveCount = active?.status === 'EXTRACTING' ? Math.max(dbCount, active.extractedSegments) : dbCount;
+    const expectedSegments = Math.max(
+      expectedFromDur,
+      active?.expectedSegments || 0,
+      effectiveCount > 0 && expectedFromDur === 0 ? effectiveCount : 0
+    );
+
+    if (active?.status === 'EXTRACTING') {
+      const pct =
+        expectedSegments > 0
+          ? Math.min(99.9, Number(((effectiveCount / expectedSegments) * 100).toFixed(1)))
+          : active.progressPct;
+      return {
+        audio_fingerprint_count: effectiveCount,
+        expected_audio_segments: expectedSegments,
+        audio_extracted_duration_sec: Math.max(dbExtractedDur, active.extractedDurationSec),
+        audio_extraction_status: 'EXTRACTING',
+        audio_extraction_progress_pct: pct,
+        audio_codec: active.codec || (row?.codec ? String(row.codec) : undefined),
+        audio_extraction_error: undefined
+      };
+    }
+
+    if (active?.status === 'NO_AUDIO_STREAM' && dbCount === 0) {
+      return {
+        audio_fingerprint_count: 0,
+        expected_audio_segments: 0,
+        audio_extracted_duration_sec: 0,
+        audio_extraction_status: 'NO_AUDIO_STREAM',
+        audio_extraction_progress_pct: 0,
+        audio_codec: undefined,
+        audio_extraction_error: active.error
+      };
+    }
+
+    if (dbCount === 0) {
+      return {
+        audio_fingerprint_count: 0,
+        expected_audio_segments: expectedSegments,
+        audio_extracted_duration_sec: 0,
+        audio_extraction_status: active?.status === 'FAILED' ? 'FAILED' : 'NOT_EXTRACTED',
+        audio_extraction_progress_pct: 0,
+        audio_codec: active?.codec,
+        audio_extraction_error: active?.error
+      };
+    }
+
+    const toleranceSegments = Math.max(2, Math.ceil(expectedSegments * 0.005));
+    const isComplete = expectedSegments > 0 ? dbCount >= Math.max(1, expectedSegments - toleranceSegments) : true;
+    const progressPct = isComplete
+      ? 100
+      : expectedSegments > 0
+      ? Math.min(99.9, Number(((dbCount / expectedSegments) * 100).toFixed(1)))
+      : 100;
+
+    return {
+      audio_fingerprint_count: dbCount,
+      expected_audio_segments: expectedSegments,
+      audio_extracted_duration_sec: dbExtractedDur,
+      audio_extraction_status: isComplete ? 'COMPLETE' : active?.status === 'FAILED' ? 'FAILED' : 'PARTIAL',
+      audio_extraction_progress_pct: progressPct,
+      audio_codec: row?.codec ? String(row.codec) : active?.codec,
+      audio_extraction_error: isComplete ? undefined : active?.error
+    };
+  }
+
+  public getReferenceAudioResumeCursor(
+    referenceId: string,
+    durationSec?: number,
+    defaultIntervalSec: number = 2
+  ): {
+    existingCount: number;
+    expectedSegments: number;
+    isComplete: boolean;
+    nextFrameIndex: number;
+    nextStartOffsetSec: number;
+    lastTimestampSec: number | null;
+    segmentDurationSec: number;
+  } {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) as cnt,
+                MAX(timestamp_sec) as max_ts,
+                MAX(frame_index) as max_idx,
+                MIN(segment_duration_sec) as seg_dur
+         FROM reference_audio_fingerprints
+         WHERE reference_id = ?`
+      )
+      .get(referenceId) as
+      | {
+          cnt?: number;
+          max_ts?: number | null;
+          max_idx?: number | null;
+          seg_dur?: number | null;
+        }
+      | undefined;
+
+    const existingCount = Number(row?.cnt || 0);
+    const segmentDurationSec =
+      row?.seg_dur && Number(row.seg_dur) > 0 ? Number(row.seg_dur) : defaultIntervalSec;
+    const expectedSegments =
+      durationSec && durationSec > 0 ? Math.max(1, Math.floor(durationSec / segmentDurationSec)) : 0;
+    const toleranceSegments = Math.max(2, Math.ceil(expectedSegments * 0.005));
+    const isComplete =
+      existingCount > 0 &&
+      (expectedSegments > 0 ? existingCount >= Math.max(1, expectedSegments - toleranceSegments) : false);
+
+    if (existingCount === 0 || row?.max_idx === null || row?.max_idx === undefined) {
+      return {
+        existingCount: 0,
+        expectedSegments,
+        isComplete: false,
+        nextFrameIndex: 0,
+        nextStartOffsetSec: 0,
+        lastTimestampSec: null,
+        segmentDurationSec
+      };
+    }
+
+    const lastTimestampSec = Number(row.max_ts ?? 0);
+    const nextFrameIndex = Number(row.max_idx) + 1;
+    const nextStartOffsetSec = Number((lastTimestampSec + segmentDurationSec).toFixed(2));
+
+    return {
+      existingCount,
+      expectedSegments,
+      isComplete,
+      nextFrameIndex,
+      nextStartOffsetSec,
+      lastTimestampSec,
+      segmentDurationSec
+    };
+  }
+
+  public insertReferenceAudioFingerprints(referenceId: string, fingerprints: AudioFingerprint[]): void {
+    if (!fingerprints || fingerprints.length === 0) return;
+    const stmt = this.db.prepare(`
+      INSERT OR REPLACE INTO reference_audio_fingerprints (
+        id, reference_id, timestamp_sec, frame_index, segment_duration_sec,
+        audio_phash_hex, rms_energy, spectral_peaks, audio_codec, sample_rate, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const now = new Date().toISOString();
+    const emittedRefAudio: Record<string, any>[] = [];
+    let inTx = false;
+    try {
+      this.db.exec('BEGIN');
+      inTx = true;
+    } catch {}
+    try {
+      for (const fp of fingerprints) {
+        const rowId = fp.id || `afp_ref_${referenceId}_${fp.frame_index}`;
+        const rowCreated = fp.created_at || now;
+        stmt.run(
+          rowId,
+          referenceId,
+          Number(fp.timestamp_sec || 0),
+          Number(fp.frame_index || 0),
+          Number(fp.segment_duration_sec ?? 2.0),
+          fp.audio_phash_hex,
+          Number(fp.rms_energy || 0),
+          Number(fp.spectral_peaks || 0),
+          fp.audio_codec || null,
+          Number(fp.sample_rate || 8000),
+          rowCreated
+        );
+        if (this.mutationListener) {
+          emittedRefAudio.push({
+            id: rowId,
+            reference_id: referenceId,
+            timestamp_sec: Number(fp.timestamp_sec || 0),
+            frame_index: Number(fp.frame_index || 0),
+            segment_duration_sec: Number(fp.segment_duration_sec ?? 2.0),
+            audio_phash_hex: fp.audio_phash_hex,
+            rms_energy: Number(fp.rms_energy || 0),
+            spectral_peaks: Number(fp.spectral_peaks || 0),
+            audio_codec: fp.audio_codec || null,
+            sample_rate: Number(fp.sample_rate || 8000),
+            created_at: rowCreated
+          });
+        }
+      }
+      if (inTx) {
+        this.db.exec('COMMIT');
+      }
+      if (emittedRefAudio.length > 0) {
+        this.emitRows('reference_audio_fingerprints', emittedRefAudio);
+      }
+    } catch (err) {
+      if (inTx) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {}
+      }
+      throw err;
+    }
+  }
+
+  public getReferenceAudioFingerprints(referenceId: string): AudioFingerprint[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM reference_audio_fingerprints WHERE reference_id = ? ORDER BY frame_index ASC, timestamp_sec ASC`)
+      .all(referenceId) as any[];
+    return rows.map(r => ({
+      id: String(r.id),
+      reference_id: String(r.reference_id),
+      timestamp_sec: Number(r.timestamp_sec),
+      frame_index: Number(r.frame_index),
+      segment_duration_sec: Number(r.segment_duration_sec ?? 2.0),
+      audio_phash_hex: String(r.audio_phash_hex),
+      rms_energy: Number(r.rms_energy),
+      spectral_peaks: Number(r.spectral_peaks),
+      audio_codec: r.audio_codec ? String(r.audio_codec) : undefined,
+      sample_rate: r.sample_rate ? Number(r.sample_rate) : 8000,
+      created_at: String(r.created_at)
+    }));
+  }
+
+  public clearReferenceAudioFingerprints(referenceId: string): void {
+    this.db.prepare(`DELETE FROM reference_audio_fingerprints WHERE reference_id = ?`).run(referenceId);
+    this.emitDeleteByKey('reference_audio_fingerprints', 'reference_id', referenceId);
+  }
+
+  public insertCandidateAudioFingerprints(candidateId: string, fingerprints: AudioFingerprint[]): void {
+    if (!fingerprints || fingerprints.length === 0) return;
+    const stmt = this.db.prepare(`
+      INSERT OR REPLACE INTO candidate_audio_fingerprints (
+        id, candidate_id, timestamp_sec, frame_index, segment_duration_sec,
+        audio_phash_hex, rms_energy, spectral_peaks, audio_codec, sample_rate, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const now = new Date().toISOString();
+    const emittedCandAudio: Record<string, any>[] = [];
+    let inTx = false;
+    try {
+      this.db.exec('BEGIN');
+      inTx = true;
+    } catch {}
+    try {
+      for (const fp of fingerprints) {
+        const rowId = fp.id || `afp_cand_${candidateId}_${fp.frame_index}`;
+        const rowCreated = fp.created_at || now;
+        stmt.run(
+          rowId,
+          candidateId,
+          Number(fp.timestamp_sec || 0),
+          Number(fp.frame_index || 0),
+          Number(fp.segment_duration_sec ?? 2.0),
+          fp.audio_phash_hex,
+          Number(fp.rms_energy || 0),
+          Number(fp.spectral_peaks || 0),
+          fp.audio_codec || null,
+          Number(fp.sample_rate || 8000),
+          rowCreated
+        );
+        if (this.mutationListener) {
+          emittedCandAudio.push({
+            id: rowId,
+            candidate_id: candidateId,
+            timestamp_sec: Number(fp.timestamp_sec || 0),
+            frame_index: Number(fp.frame_index || 0),
+            segment_duration_sec: Number(fp.segment_duration_sec ?? 2.0),
+            audio_phash_hex: fp.audio_phash_hex,
+            rms_energy: Number(fp.rms_energy || 0),
+            spectral_peaks: Number(fp.spectral_peaks || 0),
+            audio_codec: fp.audio_codec || null,
+            sample_rate: Number(fp.sample_rate || 8000),
+            created_at: rowCreated
+          });
+        }
+      }
+      if (inTx) {
+        this.db.exec('COMMIT');
+      }
+      if (emittedCandAudio.length > 0) {
+        this.emitRows('candidate_audio_fingerprints', emittedCandAudio);
+      }
+    } catch (err) {
+      if (inTx) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {}
+      }
+      throw err;
+    }
+  }
+
+  public getCandidateAudioFingerprints(candidateId: string): AudioFingerprint[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM candidate_audio_fingerprints WHERE candidate_id = ? ORDER BY frame_index ASC, timestamp_sec ASC`)
+      .all(candidateId) as any[];
+    return rows.map(r => ({
+      id: String(r.id),
+      candidate_id: String(r.candidate_id),
+      timestamp_sec: Number(r.timestamp_sec),
+      frame_index: Number(r.frame_index),
+      segment_duration_sec: Number(r.segment_duration_sec ?? 2.0),
+      audio_phash_hex: String(r.audio_phash_hex),
+      rms_energy: Number(r.rms_energy),
+      spectral_peaks: Number(r.spectral_peaks),
+      audio_codec: r.audio_codec ? String(r.audio_codec) : undefined,
+      sample_rate: r.sample_rate ? Number(r.sample_rate) : 8000,
+      created_at: String(r.created_at)
+    }));
+  }
+
+  public clearCandidateAudioFingerprints(candidateId: string): void {
+    this.db.prepare(`DELETE FROM candidate_audio_fingerprints WHERE candidate_id = ?`).run(candidateId);
+    this.emitDeleteByKey('candidate_audio_fingerprints', 'candidate_id', candidateId);
   }
 }
 

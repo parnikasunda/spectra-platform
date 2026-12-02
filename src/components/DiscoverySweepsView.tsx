@@ -24,13 +24,20 @@ import {
   ReferenceItem,
   DiscoverySourceRecord,
   CandidateItem,
-  DiscoveryPresetMode
+  DiscoveryPresetMode,
+  DomainIntelligenceRecord,
+  DomainIntelligenceSummary,
+  ContentAwareQueryPlan
 } from '../types/client.js';
 import {
   fetchDiscoverySources,
   toggleDiscoverySource,
   scanDiscoverySource,
-  expandDiscoveryInvestigation
+  expandDiscoveryInvestigation,
+  fetchDomainIntelligenceRegistry,
+  revisitDomainIntelligence,
+  revisitDomainsBatch,
+  fetchContentAwareQueryPlan
 } from '../api.js';
 import { SearchCoverageDashboard } from './SearchCoverageDashboard.js';
 
@@ -73,6 +80,30 @@ const ALL_KEYWORD_VARIATIONS = [
   'S01E01'
 ];
 
+function getDefaultModifiersForReference(ref?: ReferenceItem): string[] {
+  if (!ref) return ['HD', '1080p', '4K', '2160p'];
+  const combined = `${ref.title || ''} ${ref.season_episode_info || ''}`;
+  if (
+    /official\s+music\s+video|music\s+video|official\s+audio|official\s+video|lyric\s+video/i.test(combined) ||
+    String(ref.asset_type) === 'MUSIC_VIDEO'
+  ) {
+    return ['HD', '1080p', '4K', '2160p'];
+  }
+  if (
+    ref.asset_type === 'LIVE_SPORTS' ||
+    /\b(vs\.?|t20|t20i|odi|test\s+match|ipl|world\s+cup|premier\s+league|champions\s+league)\b/i.test(combined)
+  ) {
+    return ['LIVE', 'LIVE STREAM', 'FULL MATCH', 'HD', '1080p', '4K'];
+  }
+  if (
+    ref.asset_type === 'EPISODIC' ||
+    /\b(s\d{1,2}e\d{1,2}|season\s*\d+|episode\s*\d+)\b/i.test(combined)
+  ) {
+    return ['S01E01', 'SEASON', 'EPISODE', 'WEB-DL', 'WEBRip', '1080p', 'HD'];
+  }
+  return ['FULL MOVIE', 'HD', '1080p', '4K', '2160p', 'WEB-DL', 'WEBRip'];
+}
+
 export const DiscoverySweepsView: React.FC<DiscoverySweepsViewProps> = ({
   jobs,
   references,
@@ -108,6 +139,20 @@ export const DiscoverySweepsView: React.FC<DiscoverySweepsViewProps> = ({
   const [expandedJobIds, setExpandedJobIds] = useState<Record<string, boolean>>({});
   const [showAllProviders, setShowAllProviders] = useState(false);
 
+  // Stage 1: Persistent Domain Intelligence Registry state
+  const [domainRegistry, setDomainRegistry] = useState<DomainIntelligenceRecord[]>([]);
+  const [domainSummary, setDomainSummary] = useState<DomainIntelligenceSummary | null>(null);
+  const [domainClassFilter, setDomainClassFilter] = useState<string>('ALL');
+  const [domainSearchQuery, setDomainSearchQuery] = useState<string>('');
+  const [revisitingDomain, setRevisitingDomain] = useState<string | null>(null);
+  const [revisitingBatch, setRevisitingBatch] = useState(false);
+  const [expandedDomainNames, setExpandedDomainNames] = useState<Record<string, boolean>>({});
+  const [queryPlanPreview, setQueryPlanPreview] = useState<ContentAwareQueryPlan | null>(null);
+
+  const toggleDomainDetails = (domain: string) => {
+    setExpandedDomainNames(prev => ({ ...prev, [domain]: !prev[domain] }));
+  };
+
   const toggleSourceDetails = (sourceId: string) => {
     setExpandedSourceIds(prev => ({ ...prev, [sourceId]: !prev[sourceId] }));
   };
@@ -123,9 +168,67 @@ export const DiscoverySweepsView: React.FC<DiscoverySweepsViewProps> = ({
     } catch {}
   };
 
+  const loadDomainRegistry = async () => {
+    try {
+      const res = await fetchDomainIntelligenceRegistry({
+        classification: domainClassFilter,
+        search: domainSearchQuery || undefined
+      });
+      setDomainRegistry(res.domains || []);
+      setDomainSummary(res.summary || null);
+    } catch {}
+  };
+
+  const loadQueryPlanPreview = async (refId?: string) => {
+    try {
+      const plan = await fetchContentAwareQueryPlan({
+        referenceId: refId || targetReferenceId || references[0]?.id
+      });
+      setQueryPlanPreview(plan);
+    } catch {}
+  };
+
   useEffect(() => {
     loadDiscoverySources();
-  }, [jobs.length]);
+    loadDomainRegistry();
+    loadQueryPlanPreview(targetReferenceId);
+  }, [jobs.length, candidates.length, domainClassFilter, targetReferenceId]);
+
+  const handleRevisitSingleDomain = async (domain: string) => {
+    setRevisitingDomain(domain);
+    try {
+      const preferredRef =
+        references.find(r => r.id === targetReferenceId) ||
+        references[0];
+      await revisitDomainIntelligence(domain, {
+        target_reference_id: preferredRef?.id,
+        query_keywords: preferredRef?.title
+      });
+      await loadDomainRegistry();
+      onRefresh();
+    } catch {} finally {
+      setRevisitingDomain(null);
+    }
+  };
+
+  const handleRevisitAllDomains = async () => {
+    setRevisitingBatch(true);
+    try {
+      const preferredRef =
+        references.find(r => r.id === targetReferenceId) ||
+        references[0];
+      const res = await revisitDomainsBatch({
+        domains: domainRegistry.slice(0, 6).map(d => d.domain),
+        target_reference_id: preferredRef?.id,
+        query_keywords: preferredRef?.title
+      });
+      setDomainRegistry(res.domains || []);
+      setDomainSummary(res.summary || null);
+      onRefresh();
+    } catch {} finally {
+      setRevisitingBatch(false);
+    }
+  };
 
   const validReferences = references.filter(
     r =>
@@ -660,6 +763,240 @@ export const DiscoverySweepsView: React.FC<DiscoverySweepsViewProps> = ({
         </div>
       </section>
 
+      {/* Section 3B: Stage 1 — Persistent Domain Intelligence Registry & Content-Aware Query Plan */}
+      <section className="rounded-xl bg-slate-900/50 border border-slate-800/90 overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-800/80 flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-950/40">
+          <div>
+            <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+              <Radio className="w-4 h-4 text-cyan-400" />
+              Persistent Domain Intelligence Registry &amp; Mirror Cluster Index
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Tracks discovered domains beyond the seed list, mirror relationships, embedded player hosts, and evidence-based classification (distinguishing suspected piracy sources from forensically verified unauthorized content).
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <select
+              value={domainClassFilter}
+              onChange={(e) => setDomainClassFilter(e.target.value)}
+              className="px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded text-xs font-mono text-slate-200 focus:outline-none focus:border-cyan-400"
+            >
+              <option value="ALL">All Classifications ({domainSummary?.total_domains ?? domainRegistry.length})</option>
+              <option value="VERIFIED_UNAUTHORIZED_CONTENT">Verified Unauthorized ({domainSummary?.verified_unauthorized_domains ?? 0})</option>
+              <option value="SUSPECTED_PIRACY_SOURCE">Suspected Piracy ({domainSummary?.suspected_piracy_domains ?? 0})</option>
+              <option value="EMBED_OR_STREAM_HOST">Embed / Stream Hosts ({domainSummary?.embed_stream_hosts ?? 0})</option>
+              <option value="PUBLIC_VIDEO_PLATFORM">Public Video Platforms ({domainSummary?.public_video_platforms ?? 0})</option>
+              <option value="AUTHORIZED_OTT_PLATFORM">Authorized OTT ({domainSummary?.authorized_ott_platforms ?? 0})</option>
+              <option value="UNVERIFIED_CANDIDATE_DOMAIN">Unverified Candidates ({domainSummary?.unverified_or_general_domains ?? 0})</option>
+            </select>
+
+            <input
+              type="text"
+              value={domainSearchQuery}
+              onChange={(e) => setDomainSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') loadDomainRegistry();
+              }}
+              placeholder="Filter domain or brand..."
+              className="px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400 w-44"
+            />
+
+            <button
+              type="button"
+              disabled={revisitingBatch}
+              onClick={handleRevisitAllDomains}
+              className="px-3 py-1.5 text-xs font-medium text-slate-950 bg-cyan-400 hover:bg-cyan-300 rounded transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${revisitingBatch ? 'animate-spin' : ''}`} />
+              {revisitingBatch ? 'Revisiting Domains...' : 'Revisit Discovered Domains'}
+            </button>
+          </div>
+        </div>
+
+        {/* Summary Telemetry Strip */}
+        {domainSummary && (
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 p-4 bg-slate-950/50 border-b border-slate-800/70">
+            <div className="px-3 py-2 rounded-lg bg-slate-900/70 border border-slate-800/80">
+              <div className="text-[10px] font-mono text-slate-400">Total Domains</div>
+              <div className="text-xs font-mono font-bold text-white tabular-nums mt-0.5">{domainSummary.total_domains}</div>
+            </div>
+            <div className="px-3 py-2 rounded-lg bg-slate-900/70 border border-slate-800/80">
+              <div className="text-[10px] font-mono text-slate-400">Beyond Seed List</div>
+              <div className="text-xs font-mono font-bold text-cyan-400 tabular-nums mt-0.5">{domainSummary.previously_unknown_domains}</div>
+            </div>
+            <div className="px-3 py-2 rounded-lg bg-slate-900/70 border border-slate-800/80">
+              <div className="text-[10px] font-mono text-slate-400">Verified Unauthorized</div>
+              <div className="text-xs font-mono font-bold text-rose-400 tabular-nums mt-0.5">{domainSummary.verified_unauthorized_domains}</div>
+            </div>
+            <div className="px-3 py-2 rounded-lg bg-slate-900/70 border border-slate-800/80">
+              <div className="text-[10px] font-mono text-slate-400">Suspected Piracy</div>
+              <div className="text-xs font-mono font-bold text-amber-300 tabular-nums mt-0.5">{domainSummary.suspected_piracy_domains}</div>
+            </div>
+            <div className="px-3 py-2 rounded-lg bg-slate-900/70 border border-slate-800/80">
+              <div className="text-[10px] font-mono text-slate-400">Embed / Stream Hosts</div>
+              <div className="text-xs font-mono font-bold text-cyan-300 tabular-nums mt-0.5">{domainSummary.embed_stream_hosts}</div>
+            </div>
+            <div className="px-3 py-2 rounded-lg bg-slate-900/70 border border-slate-800/80">
+              <div className="text-[10px] font-mono text-slate-400">Mirror Clusters</div>
+              <div className="text-xs font-mono font-bold text-emerald-400 tabular-nums mt-0.5">{domainSummary.mirror_clusters_count}</div>
+            </div>
+            <div className="px-3 py-2 rounded-lg bg-slate-900/70 border border-slate-800/80">
+              <div className="text-[10px] font-mono text-slate-400">Associated Pages</div>
+              <div className="text-xs font-mono font-bold text-white tabular-nums mt-0.5">{domainSummary.total_associated_pages}</div>
+            </div>
+            <div className="px-3 py-2 rounded-lg bg-slate-900/70 border border-slate-800/80">
+              <div className="text-[10px] font-mono text-slate-400">Domain Revisits</div>
+              <div className="text-xs font-mono font-bold text-emerald-300 tabular-nums mt-0.5">{domainSummary.total_revisits}</div>
+            </div>
+          </div>
+        )}
+
+        {/* Content-Aware Query Expansion Preview */}
+        {queryPlanPreview && (
+          <div className="px-5 py-3 bg-slate-950/30 border-b border-slate-800/70 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+              <span className="font-mono text-[11px] text-cyan-400 uppercase tracking-wider">
+                Active Content-Aware Query Expansion ({queryPlanPreview.expanded_queries.length} Expanded Search Queries)
+              </span>
+              <span className="font-mono text-[11px] text-slate-400">
+                Primary Anchor: <span className="text-slate-200">{queryPlanPreview.primary_title}</span>
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5 font-mono text-[11px] text-slate-300">
+              {queryPlanPreview.expanded_queries.slice(0, 10).map((q, idx) => (
+                <span key={idx} className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-cyan-200">
+                  {q}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Domain Intelligence Rows */}
+        <div className="divide-y divide-slate-800/70">
+          {domainRegistry.length === 0 ? (
+            <div className="p-8 text-center text-xs text-slate-400">
+              No domains match the current filter. Launch a Discovery Sweep or click Revisit Discovered Domains to populate domain intelligence.
+            </div>
+          ) : (
+            domainRegistry.slice(0, 25).map((domRec) => {
+              const isExpanded = Boolean(expandedDomainNames[domRec.domain]);
+              const isRevisiting = revisitingDomain === domRec.domain;
+
+              const classColor =
+                domRec.classification === 'VERIFIED_UNAUTHORIZED_CONTENT'
+                  ? 'text-rose-400 border-rose-800/70 bg-rose-950/30'
+                  : domRec.classification === 'SUSPECTED_PIRACY_SOURCE'
+                  ? 'text-amber-300 border-amber-800/70 bg-amber-950/30'
+                  : domRec.classification === 'EMBED_OR_STREAM_HOST'
+                  ? 'text-cyan-300 border-cyan-800/70 bg-cyan-950/30'
+                  : domRec.classification === 'AUTHORIZED_OTT_PLATFORM' || domRec.classification === 'PUBLIC_VIDEO_PLATFORM'
+                  ? 'text-emerald-300 border-emerald-800/70 bg-emerald-950/30'
+                  : 'text-slate-300 border-slate-700 bg-slate-900';
+
+              return (
+                <div key={domRec.domain} className="p-4 sm:px-5 space-y-2.5 hover:bg-slate-800/15 transition-colors">
+                  <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-mono font-bold text-white">{domRec.domain}</span>
+                        {domRec.redirect_target_domain && domRec.redirect_target_domain !== domRec.domain && (
+                          <span className="text-[11px] font-mono text-amber-300">
+                            → {domRec.redirect_target_domain}
+                          </span>
+                        )}
+                        <span className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded border ${classColor}`}>
+                          {domRec.classification} ({domRec.classification_confidence}% conf)
+                        </span>
+                        <span className="text-[11px] font-mono text-slate-400">
+                          Origin: {domRec.discovery_origin}
+                        </span>
+                        <span className="text-slate-700">•</span>
+                        <span className="text-[11px] font-mono text-slate-300 tabular-nums">
+                          Status: {domRec.accessibility_status}{domRec.last_http_status ? ` (HTTP ${domRec.last_http_status})` : ''}
+                        </span>
+                        <span className="text-slate-700">•</span>
+                        <span className="text-[11px] font-mono text-cyan-400 tabular-nums">
+                          Pages: {domRec.associated_pages.length} | Media: {domRec.direct_media_count} | Revisits: {domRec.revisit_count}
+                        </span>
+                      </div>
+
+                      {domRec.related_mirror_domains.length > 0 && (
+                        <div className="text-[11px] font-mono text-slate-400">
+                          Related Mirrors ({domRec.root_brand_token}):{' '}
+                          <span className="text-cyan-300">{domRec.related_mirror_domains.join(', ')}</span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => toggleDomainDetails(domRec.domain)}
+                        className="px-2.5 py-1 text-xs font-mono text-slate-300 hover:text-white bg-slate-900 hover:bg-slate-800 border border-slate-700/80 rounded flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      >
+                        {isExpanded ? 'Hide Evidence & History' : 'Evidence & History'}
+                        {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isRevisiting}
+                        onClick={() => handleRevisitSingleDomain(domRec.domain)}
+                        className="px-2.5 py-1 text-xs font-mono text-cyan-300 hover:text-cyan-200 bg-slate-900 hover:bg-slate-800 border border-cyan-800/70 rounded flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isRevisiting ? 'animate-spin' : ''}`} />
+                        {isRevisiting ? 'Probing...' : 'Revisit Domain'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {isExpanded && (
+                    <div className="pt-2.5 border-t border-slate-800/70 grid grid-cols-1 lg:grid-cols-3 gap-3 text-[11px] font-mono">
+                      <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800/80 space-y-1">
+                        <div className="text-slate-300 font-semibold">Classification Evidence</div>
+                        {domRec.classification_evidence.map((ev, i) => (
+                          <div key={i} className="text-slate-400 leading-relaxed">
+                            • {ev}
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800/80 space-y-1">
+                        <div className="text-slate-300 font-semibold">
+                          Associated Pages ({domRec.associated_pages.length}) &amp; Embed Hosts ({domRec.embedded_hosts.length})
+                        </div>
+                        {domRec.associated_pages.slice(0, 4).map((p, i) => (
+                          <div key={i} className="text-cyan-300 truncate" title={p.url}>
+                            • {p.title || p.url}
+                          </div>
+                        ))}
+                        {domRec.embedded_hosts.length > 0 && (
+                          <div className="text-amber-300 pt-1">
+                            Embed Hosts: {domRec.embedded_hosts.join(', ')}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800/80 space-y-1">
+                        <div className="text-slate-300 font-semibold">
+                          Discovery &amp; Revisit History ({domRec.discovery_history.length})
+                        </div>
+                        {domRec.discovery_history.slice(-4).map((h, i) => (
+                          <div key={i} className="text-slate-400 leading-relaxed">
+                            [{new Date(h.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}] {h.summary}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      </section>
+
       {/* Section 5: Discovery Sweeps Execution Log */}
       <section className="rounded-xl bg-slate-900/50 border border-slate-800/90 overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-950/40">
@@ -925,9 +1262,12 @@ export const DiscoverySweepsView: React.FC<DiscoverySweepsViewProps> = ({
                       if (ref) {
                         const kw = `${ref.title}${ref.season_episode_info ? ` ${ref.season_episode_info}` : ''}`.trim();
                         setKeywords(kw);
+                        setSelectedVariations(getDefaultModifiersForReference(ref));
                         if (!jobName || jobName.startsWith('Live Sweep:') || jobName.startsWith('Sweep:')) {
                           setJobName(`Live Sweep: ${ref.title.slice(0, 32)}`);
                         }
+                      } else {
+                        setSelectedVariations(getDefaultModifiersForReference(undefined));
                       }
                     }}
                     className="w-full px-3 py-1.5 bg-slate-950 border border-slate-800 rounded text-xs text-white focus:outline-none focus:border-cyan-400"

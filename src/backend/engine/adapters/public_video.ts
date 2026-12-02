@@ -30,9 +30,24 @@ export class PublicVideoPlatformsAdapter implements SourceAdapter {
     return this.lastDiagnostic;
   }
 
+  /**
+   * Sanitizes raw search strings for Internet Archive's Lucene/Solr parser by removing
+   * syntax-breaking punctuation (parentheses, brackets, quotes, dashes, colons, etc.).
+   */
+  public static sanitizeInternetArchiveQuery(rawQuery: string, stripParenthetical: boolean = false): string {
+    let q = rawQuery;
+    if (stripParenthetical) {
+      q = q.replace(/\([^)]*\)/g, ' ').replace(/\[[^\]]*\]/g, ' ');
+    }
+    return q
+      .replace(/[()[\]{}"'–—\-:/\\|*?~^!+&,;]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
   public async discover(
     query: string,
-    options: { maxResults?: number; referenceTitle?: string } = {}
+    options: { maxResults?: number; referenceTitle?: string; keywordCombinations?: string[] } = {}
   ): Promise<DiscoveredItem[]> {
     const limit = options.maxResults || 8;
     const cleanQuery = query.trim();
@@ -43,142 +58,238 @@ export class PublicVideoPlatformsAdapter implements SourceAdapter {
         sourceCategory: this.sourceCategory,
         status: 'NO_RESULTS',
         candidatesFound: 0,
-        message: 'Empty search query provided to Public Video Platforms adapter.'
+        message: 'Empty search query provided to Public Video Platforms adapter.',
+        executedQueries: []
       };
       return [];
     }
 
-    const results: DiscoveredItem[] = [];
+    const maxQueries = limit >= 20 ? 5 : 4;
+    const baseQueries = YouTubeAdapter.selectDiscoveryQueries(
+      cleanQuery,
+      options.keywordCombinations,
+      maxQueries
+    );
+
+    // Build deduplicated Dailymotion queries (also adding parenthetical-stripped form if raw title had parens)
+    const dmQueries: string[] = [];
+    const seenDmQ = new Set<string>();
+    const addDmQuery = (q: string) => {
+      const cleaned = q.replace(/[–—]+/g, ' ').replace(/\s+/g, ' ').trim();
+      const key = cleaned.toLowerCase();
+      if (!key || seenDmQ.has(key) || dmQueries.length >= maxQueries) return;
+      seenDmQ.add(key);
+      dmQueries.push(cleaned);
+    };
+    for (const q of baseQueries) addDmQuery(q);
+    const strippedPrimary = PublicVideoPlatformsAdapter.sanitizeInternetArchiveQuery(cleanQuery, true);
+    if (strippedPrimary) addDmQuery(strippedPrimary);
+
+    // Build deduplicated, Solr-safe Internet Archive queries (prioritizing clean parenthetical-stripped form)
+    const iaQueries: string[] = [];
+    const seenIaQ = new Set<string>();
+    const addIaQuery = (q: string) => {
+      const sanitized = PublicVideoPlatformsAdapter.sanitizeInternetArchiveQuery(q, false);
+      const key = sanitized.toLowerCase();
+      if (!key || seenIaQ.has(key) || iaQueries.length >= maxQueries) return;
+      seenIaQ.add(key);
+      iaQueries.push(sanitized);
+    };
+    if (strippedPrimary) addIaQuery(strippedPrimary);
+    for (const q of baseQueries) {
+      const stripped = PublicVideoPlatformsAdapter.sanitizeInternetArchiveQuery(q, true);
+      if (stripped) addIaQuery(stripped);
+      addIaQuery(q);
+    }
+
+    const dmResultsById = new Map<string, DiscoveredItem>();
+    const iaResultsById = new Map<string, DiscoveredItem>();
+    const dmExecuted: string[] = [];
+    const iaExecuted: string[] = [];
     const subDiagnostics: string[] = [];
     let hadNetworkError = false;
 
-    // 1. Dailymotion Public REST API (no API key required)
-    try {
-      const dmLimit = Math.max(4, Math.ceil(limit / 2));
-      const dmUrl = `https://api.dailymotion.com/videos?search=${encodeURIComponent(cleanQuery)}&limit=${dmLimit}&fields=id,title,url,owner.screenname,duration`;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 7000);
+    const dmLimit = Math.max(4, Math.ceil(limit * 0.6));
+    const iaLimit = Math.max(4, Math.ceil(limit * 0.5));
 
-      const dmRes = await fetch(dmUrl, {
-        signal: controller.signal,
-        headers: { 'Accept': 'application/json' }
-      });
-      clearTimeout(timer);
+    // 1. Dailymotion Public REST API (no API key required) — top 3–5 deduplicated queries
+    let dmLastHttpError = '';
+    for (const qStr of dmQueries) {
+      if (dmExecuted.length >= 3 && dmResultsById.size >= dmLimit) break;
+      dmExecuted.push(qStr);
+      try {
+        const dmUrl = `https://api.dailymotion.com/videos?search=${encodeURIComponent(qStr)}&limit=${Math.min(20, Math.max(8, dmLimit))}&fields=id,title,url,owner.screenname,duration`;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 7000);
 
-      if (dmRes.ok) {
-        const dmJson: any = await dmRes.json();
-        const dmList = Array.isArray(dmJson?.list) ? dmJson.list : [];
-        let dmAdded = 0;
+        const dmRes = await fetch(dmUrl, {
+          signal: controller.signal,
+          headers: { 'Accept': 'application/json' }
+        });
+        clearTimeout(timer);
 
-        for (const item of dmList) {
-          if (!item?.id || !item?.title) continue;
-          const videoUrl = item.url || `https://www.dailymotion.com/video/${item.id}`;
-          const genericCheck = CandidateResearchEngine.isGenericPlatformTestVideo(
-            `${item.title} ${videoUrl}`,
-            options.referenceTitle || cleanQuery
-          );
-          if (genericCheck.isGenericTest) continue;
+        if (dmRes.ok) {
+          const dmJson: any = await dmRes.json();
+          const dmList = Array.isArray(dmJson?.list) ? dmJson.list : [];
 
-          const relevance = YouTubeAdapter.computeRelevanceScore(item.title, cleanQuery, options.referenceTitle);
-          if (relevance < 0.25) continue;
+          for (const item of dmList) {
+            if (!item?.id || !item?.title) continue;
+            const idKey = String(item.id);
+            const existing = dmResultsById.get(idKey);
+            if (existing) {
+              existing.matchedKeywords = Array.from(new Set([...(existing.matchedKeywords || []), qStr]));
+              continue;
+            }
 
-          results.push({
-            url: videoUrl,
-            title: String(item.title).trim(),
-            platform: 'Dailymotion',
-            sourceCategory: 'PUBLIC_PLATFORM',
-            assetKind: 'DISCOVERED_PAGE',
-            suggestedType: 'HTML_PLAYER',
-            domain: 'dailymotion.com',
-            isLive: false,
-            relevanceScore: relevance,
-            metadata: {
+            const videoUrl = item.url || `https://www.dailymotion.com/video/${item.id}`;
+            const genericCheck = CandidateResearchEngine.isGenericPlatformTestVideo(
+              `${item.title} ${videoUrl}`,
+              options.referenceTitle || cleanQuery
+            );
+            if (genericCheck.isGenericTest) continue;
+
+            const relevance = YouTubeAdapter.computeRelevanceScore(
+              item.title,
+              qStr,
+              options.referenceTitle || cleanQuery
+            );
+            if (relevance < 0.25) continue;
+
+            dmResultsById.set(idKey, {
+              url: videoUrl,
+              title: String(item.title).trim(),
               platform: 'Dailymotion',
-              videoId: item.id,
-              owner: item['owner.screenname'] || 'Dailymotion User',
-              durationSec: Number(item.duration) || undefined,
-              relevanceScore: relevance
-            }
-          });
-          dmAdded++;
+              sourceCategory: 'PUBLIC_PLATFORM',
+              assetKind: 'DISCOVERED_PAGE',
+              suggestedType: 'HTML_PLAYER',
+              domain: 'dailymotion.com',
+              isLive: false,
+              matchedKeywords: [qStr],
+              relevanceScore: relevance,
+              metadata: {
+                platform: 'Dailymotion',
+                videoId: item.id,
+                owner: item['owner.screenname'] || 'Dailymotion User',
+                durationSec: Number(item.duration) || undefined,
+                searchQuery: qStr,
+                relevanceScore: relevance
+              }
+            });
+          }
+        } else {
+          dmLastHttpError = `HTTP ${dmRes.status}`;
         }
-        subDiagnostics.push(`Dailymotion API: ${dmAdded} relevant result(s)`);
-      } else {
-        subDiagnostics.push(`Dailymotion API: HTTP ${dmRes.status}`);
+      } catch (err: any) {
+        hadNetworkError = true;
+        dmLastHttpError = err.message || 'Network error';
       }
-    } catch (err: any) {
-      hadNetworkError = true;
-      subDiagnostics.push(`Dailymotion API error: ${err.message}`);
     }
+    subDiagnostics.push(
+      `Dailymotion API (${dmExecuted.length} queries): ${dmResultsById.size} relevant result(s)${dmLastHttpError && dmResultsById.size === 0 ? ` [${dmLastHttpError}]` : ''}`
+    );
 
-    // 2. Internet Archive Advanced Search API (no API key required)
-    try {
-      const iaLimit = Math.max(4, Math.ceil(limit / 2));
-      const iaSearchQuery = `(${cleanQuery}) AND mediatype:(movies)`;
-      const iaUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(iaSearchQuery)}&fl[]=identifier,title,creator&rows=${iaLimit}&page=1&output=json`;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 7000);
+    // 2. Internet Archive Advanced Search API (no API key required) — top 3–5 Solr-safe deduplicated queries
+    let iaLastHttpError = '';
+    for (const qStr of iaQueries) {
+      if (iaExecuted.length >= 3 && iaResultsById.size >= iaLimit) break;
+      iaExecuted.push(qStr);
+      try {
+        const iaSearchQuery = `(${qStr}) AND mediatype:(movies)`;
+        const iaUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(iaSearchQuery)}&fl[]=identifier,title,creator&rows=${Math.min(20, Math.max(8, iaLimit))}&page=1&output=json`;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 7000);
 
-      const iaRes = await fetch(iaUrl, {
-        signal: controller.signal,
-        headers: { 'Accept': 'application/json' }
-      });
-      clearTimeout(timer);
+        const iaRes = await fetch(iaUrl, {
+          signal: controller.signal,
+          headers: { 'Accept': 'application/json' }
+        });
+        clearTimeout(timer);
 
-      if (iaRes.ok) {
-        const iaJson: any = await iaRes.json();
-        const docs = Array.isArray(iaJson?.response?.docs) ? iaJson.response.docs : [];
-        let iaAdded = 0;
+        if (iaRes.ok) {
+          const iaJson: any = await iaRes.json();
+          const docs = Array.isArray(iaJson?.response?.docs) ? iaJson.response.docs : [];
 
-        for (const doc of docs) {
-          if (!doc?.identifier || !doc?.title) continue;
-          const titleStr = Array.isArray(doc.title) ? doc.title[0] : String(doc.title);
-          const itemUrl = `https://archive.org/details/${doc.identifier}`;
-          const genericCheck = CandidateResearchEngine.isGenericPlatformTestVideo(
-            `${titleStr} ${itemUrl}`,
-            options.referenceTitle || cleanQuery
-          );
-          if (genericCheck.isGenericTest) continue;
+          for (const doc of docs) {
+            if (!doc?.identifier || !doc?.title) continue;
+            const idKey = String(doc.identifier);
+            const existing = iaResultsById.get(idKey);
+            if (existing) {
+              existing.matchedKeywords = Array.from(new Set([...(existing.matchedKeywords || []), qStr]));
+              continue;
+            }
 
-          const relevance = YouTubeAdapter.computeRelevanceScore(titleStr, cleanQuery, options.referenceTitle);
-          // Require stronger keyword overlap on Internet Archive to avoid unrelated items
-          if (relevance < 0.28) continue;
+            const titleStr = Array.isArray(doc.title) ? doc.title[0] : String(doc.title);
+            const itemUrl = `https://archive.org/details/${doc.identifier}`;
+            const genericCheck = CandidateResearchEngine.isGenericPlatformTestVideo(
+              `${titleStr} ${itemUrl}`,
+              options.referenceTitle || cleanQuery
+            );
+            if (genericCheck.isGenericTest) continue;
 
-          results.push({
-            url: itemUrl,
-            title: titleStr.trim(),
-            platform: 'Internet Archive',
-            sourceCategory: 'PUBLIC_PLATFORM',
-            assetKind: 'DISCOVERED_PAGE',
-            suggestedType: 'MP4',
-            domain: 'archive.org',
-            isLive: false,
-            relevanceScore: relevance,
-            metadata: {
+            const relevance = YouTubeAdapter.computeRelevanceScore(
+              titleStr,
+              qStr,
+              options.referenceTitle || cleanQuery
+            );
+            // Require stronger keyword overlap on Internet Archive to avoid unrelated items
+            if (relevance < 0.28) continue;
+
+            iaResultsById.set(idKey, {
+              url: itemUrl,
+              title: titleStr.trim(),
               platform: 'Internet Archive',
-              identifier: doc.identifier,
-              creator: doc.creator,
-              relevanceScore: relevance
-            }
-          });
-          iaAdded++;
+              sourceCategory: 'PUBLIC_PLATFORM',
+              assetKind: 'DISCOVERED_PAGE',
+              suggestedType: 'MP4',
+              domain: 'archive.org',
+              isLive: false,
+              matchedKeywords: [qStr],
+              relevanceScore: relevance,
+              metadata: {
+                platform: 'Internet Archive',
+                identifier: doc.identifier,
+                creator: doc.creator,
+                searchQuery: qStr,
+                relevanceScore: relevance
+              }
+            });
+          }
+        } else {
+          iaLastHttpError = `HTTP ${iaRes.status}`;
         }
-        subDiagnostics.push(`Internet Archive API: ${iaAdded} relevant result(s)`);
-      } else {
-        subDiagnostics.push(`Internet Archive API: HTTP ${iaRes.status}`);
+      } catch (err: any) {
+        hadNetworkError = true;
+        iaLastHttpError = err.message || 'Network error';
       }
-    } catch (err: any) {
-      hadNetworkError = true;
-      subDiagnostics.push(`Internet Archive API error: ${err.message}`);
+    }
+    subDiagnostics.push(
+      `Internet Archive API (${iaExecuted.length} queries): ${iaResultsById.size} relevant result(s)${iaLastHttpError && iaResultsById.size === 0 ? ` [${iaLastHttpError}]` : ''}`
+    );
+
+    // Preserve balanced results from both Dailymotion and Internet Archive up to limit
+    const sortedDm = Array.from(dmResultsById.values()).sort((a, b) => (b.relevanceScore ?? 0) - (a.relevanceScore ?? 0));
+    const sortedIa = Array.from(iaResultsById.values()).sort((a, b) => (b.relevanceScore ?? 0) - (a.relevanceScore ?? 0));
+    const finalResults: DiscoveredItem[] = [];
+    const maxLen = Math.max(sortedDm.length, sortedIa.length);
+    for (let i = 0; i < maxLen && finalResults.length < limit; i++) {
+      if (i < sortedIa.length && finalResults.length < limit) finalResults.push(sortedIa[i]);
+      if (i < sortedDm.length && finalResults.length < limit) finalResults.push(sortedDm[i]);
     }
 
-    const finalResults = results.slice(0, limit);
+    const allExecutedQueries = Array.from(
+      new Set([
+        ...dmExecuted.map(q => `[Dailymotion] ${q}`),
+        ...iaExecuted.map(q => `[Internet Archive] ${q}`)
+      ])
+    );
+
     this.lastDiagnostic = {
       adapterId: this.id,
       adapterName: this.name,
       sourceCategory: this.sourceCategory,
       status: finalResults.length > 0 ? 'LIVE_OK' : (hadNetworkError ? 'NETWORK_ERROR' : 'NO_RESULTS'),
       candidatesFound: finalResults.length,
+      executedQueries: allExecutedQueries,
       message: subDiagnostics.join(' | ')
     };
 

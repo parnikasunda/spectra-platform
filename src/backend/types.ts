@@ -307,6 +307,13 @@ export interface ReferenceItem {
   extraction_status?: ExtractionStatus;
   extraction_error?: string;
   extraction_progress_pct?: number;
+  audio_fingerprint_count?: number;
+  expected_audio_segments?: number;
+  audio_extracted_duration_sec?: number;
+  audio_extraction_status?: 'NOT_EXTRACTED' | 'EXTRACTING' | 'PARTIAL' | 'COMPLETE' | 'NO_AUDIO_STREAM' | 'FAILED';
+  audio_extraction_progress_pct?: number;
+  audio_codec?: string;
+  audio_extraction_error?: string;
   notes?: string;
 }
 
@@ -332,10 +339,13 @@ export interface AudioFingerprint {
   reference_id?: string;
   candidate_id?: string;
   timestamp_sec: number;
+  segment_duration_sec?: number;
   frame_index: number;
   audio_phash_hex: string;
   rms_energy: number;
   spectral_peaks: number;
+  audio_codec?: string;
+  sample_rate?: number;
   created_at: string;
 }
 
@@ -818,9 +828,50 @@ export interface FullCoverageMatchMetrics {
 export interface AudioMatchMetrics {
   has_audio: boolean;
   audio_fingerprint_supported: boolean;
+  audio_match_status?: 'MATCHED' | 'WEAK_MATCH' | 'NO_MATCH' | 'UNAVAILABLE';
+  audio_status_reason?: string;
+  audio_source_status?:
+    | 'EXTRACTED'
+    | 'HTML_PLAYER_NO_DIRECT_AUDIO'
+    | 'INACCESSIBLE_OR_BLOCKED'
+    | 'NO_AUDIO_STREAM'
+    | 'REFERENCE_AUDIO_UNAVAILABLE';
+  verification_modality?: 'MULTIMODAL' | 'VISUAL_ONLY' | 'AUDIO_ONLY' | 'NONE';
+  audio_confidence_score?: number;
   audio_similarity_pct: number;
   matched_duration_sec: number;
   audio_hash_sample?: string;
+  matched_segments_count?: number;
+  total_compared_segments?: number;
+  total_reference_audio_segments?: number;
+  candidate_audio_coverage_pct?: number;
+  reference_audio_coverage_pct?: number;
+  best_temporal_offset_sec?: number;
+  min_audio_hamming_dist?: number;
+  avg_audio_hamming_dist?: number;
+  reference_start_sec?: number;
+  reference_end_sec?: number;
+  candidate_start_sec?: number;
+  candidate_end_sec?: number;
+  matched_audio_segments?: Array<{
+    segment_index: number;
+    reference_start_sec: number;
+    reference_end_sec: number;
+    candidate_start_sec: number;
+    candidate_end_sec: number;
+    matched_count: number;
+    duration_sec: number;
+    avg_hamming_dist: number;
+    offset_sec: number;
+  }>;
+  matched_audio_pairs?: Array<{
+    reference_timestamp_sec: number;
+    candidate_timestamp_sec: number;
+    hamming_distance: number;
+    similarity_pct: number;
+    reference_audio_hash: string;
+    candidate_audio_hash: string;
+  }>;
 }
 
 export interface EvidenceRecord {
@@ -884,3 +935,135 @@ export interface SystemStats {
   asset_type_breakdown: Record<string, number>;
   provider_breakdown: Record<string, number>;
 }
+
+/**
+ * Stage 1: Persistent Domain Intelligence Registry & Content-Aware Discovery Expansion Types
+ */
+export type DomainClassification =
+  | 'VERIFIED_UNAUTHORIZED_CONTENT'
+  | 'SUSPECTED_PIRACY_SOURCE'
+  | 'EMBED_OR_STREAM_HOST'
+  | 'PUBLIC_VIDEO_PLATFORM'
+  | 'AUTHORIZED_OTT_PLATFORM'
+  | 'GENERAL_WEB_DOMAIN'
+  | 'UNVERIFIED_CANDIDATE_DOMAIN';
+
+export type DomainAccessibilityStatus =
+  | 'ACCESSIBLE'
+  | 'REDIRECTED'
+  | 'ACCESS_RESTRICTED'
+  | 'BLOCKED'
+  | 'UNREACHABLE'
+  | 'UNKNOWN';
+
+export type DomainDiscoveryOrigin =
+  | 'SEED_SOURCE'
+  | 'WEB_SEARCH_EXPANSION'
+  | 'MIRROR_DETECTION'
+  | 'REDIRECT_RESOLUTION'
+  | 'EMBED_EXTRACTION'
+  | 'OUTBOUND_LINK_DISCOVERY'
+  | 'CANDIDATE_INGEST';
+
+export interface DomainAssociatedPage {
+  url: string;
+  canonical_url: string;
+  title: string;
+  discovered_at: string;
+  last_seen_at: string;
+  source_provider: string;
+  matched_reference_ids: string[];
+  embedded_players: string[];
+  direct_media_urls: string[];
+  pipeline_status?: string;
+}
+
+export interface DomainHistoryEvent {
+  timestamp: string;
+  event_type:
+    | 'DISCOVERED'
+    | 'REVISITED'
+    | 'REDIRECT_DETECTED'
+    | 'NEW_PAGE_FOUND'
+    | 'EMBED_DETECTED'
+    | 'CLASSIFICATION_UPDATED'
+    | 'FORENSIC_EVIDENCE_LINKED';
+  summary: string;
+  http_status?: number;
+  accessibility_status?: DomainAccessibilityStatus;
+  new_pages_count?: number;
+  new_media_count?: number;
+}
+
+export interface DomainIntelligenceRecord {
+  domain: string;
+  canonical_domain: string;
+  root_brand_token: string;
+  classification: DomainClassification;
+  classification_confidence: number;
+  classification_evidence: string[];
+  discovery_origin: DomainDiscoveryOrigin;
+  first_discovered_at: string;
+  last_seen_at: string;
+  last_revisited_at?: string;
+  revisit_count: number;
+  accessibility_status: DomainAccessibilityStatus;
+  last_http_status: number;
+  last_latency_ms: number;
+  redirect_target_domain?: string;
+  related_mirror_domains: string[];
+  associated_pages: DomainAssociatedPage[];
+  embedded_hosts: string[];
+  direct_media_urls: string[];
+  direct_media_count: number;
+  candidate_count: number;
+  matched_reference_ids: string[];
+  potential_match_count: number;
+  confirmed_infringement_count: number;
+  discovery_history: DomainHistoryEvent[];
+  notes?: string;
+}
+
+export interface DomainIntelligenceSummary {
+  total_domains: number;
+  previously_unknown_domains: number;
+  suspected_piracy_domains: number;
+  verified_unauthorized_domains: number;
+  embed_stream_hosts: number;
+  public_video_platforms: number;
+  authorized_ott_platforms: number;
+  unverified_or_general_domains: number;
+  accessible_domains: number;
+  mirror_clusters_count: number;
+  total_associated_pages: number;
+  total_revisits: number;
+}
+
+export interface ContentAwareQueryPlan {
+  reference_id?: string;
+  primary_title: string;
+  alternate_titles: string[];
+  event_or_episode_identifiers: string[];
+  dates_and_years: string[];
+  participants_or_entities: string[];
+  streaming_terminology: string[];
+  expanded_queries: string[];
+}
+
+export interface DomainRevisitReport {
+  domain: string;
+  revisited_at: string;
+  previous_accessibility: DomainAccessibilityStatus;
+  current_accessibility: DomainAccessibilityStatus;
+  http_status: number;
+  latency_ms: number;
+  redirected_to_domain?: string;
+  pages_probed: number;
+  new_pages_discovered: number;
+  new_candidates_ingested: number;
+  new_embedded_players_found: number;
+  new_direct_media_found: number;
+  new_mirrors_detected: string[];
+  updated_record: DomainIntelligenceRecord;
+}
+

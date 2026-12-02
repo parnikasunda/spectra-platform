@@ -32,11 +32,6 @@ export function ensureMasterVideosExist() {
     fs.mkdirSync(thumbnailsDir, { recursive: true });
   } else {
     try {
-      // Trigger self-healing for any persisted references whose thumbnail files exist in SQLite base64 data
-      const allRefs = db.getReferences();
-      for (const r of allRefs) {
-        db.getReferenceFingerprints(r.id);
-      }
       const existing = fs.readdirSync(thumbnailsDir);
       for (const file of existing) {
         if (file.endsWith('.svg')) {

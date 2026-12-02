@@ -13,13 +13,16 @@
 import fs from 'node:fs';
 import { db } from '../db/database.js';
 import { FingerprintEngine } from './fingerprint.js';
+import { AudioPipeline } from './audioPipeline.js';
 import { CandidateResearchEngine } from './candidateResearch.js';
+import { DomainIntelligenceEngine } from './domainIntelligence.js';
 import { AdapterRegistry, YouTubeAdapter } from './adapters/index.js';
 import {
   CandidateItem,
   EvidenceRecord,
   FrameFingerprint,
   AudioFingerprint,
+  AudioMatchMetrics,
   PipelineStatus
 } from '../types.js';
 
@@ -201,6 +204,42 @@ export class VerifierEngine {
       log(`[Verification Policy] Title/metadata research is strictly separated from forensic frame confidence. Perceptual frame sequence comparison is required.`);
     }
 
+    // Stage 2: Automatic Media Acquisition Route Inspection for Reachable Webpages & Embedded Players
+    if (
+      (pipelineStatus === 'REACHABLE' || (pipelineStatus === 'MEDIA_DETECTED' && !probeResult.resolvedMediaUrl)) &&
+      !candidate.file_path &&
+      /^https?:\/\//i.test(candidate.source_url)
+    ) {
+      try {
+        const routeInspection = await FingerprintEngine.inspectReferenceUrlAvailability(candidate.source_url);
+        if (routeInspection.resolvedMediaUrl && routeInspection.acquisitionStatus === 'DIRECT_MEDIA_ACQUIRED') {
+          probeResult.resolvedMediaUrl = routeInspection.resolvedMediaUrl;
+          pipelineStatus = 'MEDIA_DETECTED';
+          log(
+            `[Stage 2 Acquisition Route] Auto-resolved accessible media stream from webpage/embed: ${routeInspection.resolvedMediaUrl} (${routeInspection.acquisitionStatus})`
+          );
+        } else if (routeInspection.reason) {
+          log(`[Stage 2 Acquisition Diagnostic] ${routeInspection.acquisitionStatus}: ${routeInspection.reason}`);
+        }
+      } catch {}
+    }
+
+    // Recognize direct audio-only streams (audio/* Content-Type or .mp3/.m4a/.wav/.aac/.ogg/.flac/.opus)
+    const contentTypeHeader = String(rawHeaders['content-type'] || rawHeaders['Content-Type'] || '').toLowerCase();
+    const isDirectAudioUrl =
+      contentTypeHeader.startsWith('audio/') ||
+      /\.(mp3|m4a|wav|aac|ogg|flac|opus)(\?|$)/i.test(finalUrl || probeTargetUrl);
+    if (
+      isDirectAudioUrl &&
+      reachabilityCode >= 200 &&
+      reachabilityCode < 400 &&
+      !probeResult.resolvedMediaUrl
+    ) {
+      probeResult.resolvedMediaUrl = finalUrl || probeTargetUrl;
+      pipelineStatus = 'MEDIA_DETECTED';
+      log(`[Stage 2 Audio Detection] Direct audio stream detected (${contentTypeHeader || 'audio URL'}): ${probeResult.resolvedMediaUrl}`);
+    }
+
     // If the candidate URL is merely a reachable HTML webpage, article, image, or embedded player page
     // without a decodable video stream, keep it as REACHABLE or MEDIA_DETECTED (never VERIFIED_VIDEO_ASSET).
     if (pipelineStatus === 'REACHABLE' || (pipelineStatus === 'MEDIA_DETECTED' && !probeResult.resolvedMediaUrl && !candidate.file_path)) {
@@ -250,6 +289,10 @@ export class VerifierEngine {
         last_inspected_at: new Date().toISOString()
       });
 
+      try {
+        DomainIntelligenceEngine.syncRegistryFromDatabase(db);
+      } catch {}
+
       return {
         candidate: db.getCandidateById(candidate.id)!,
         evidenceRecord: null,
@@ -265,7 +308,9 @@ export class VerifierEngine {
       fp => Boolean(fp.thumbnail_url || fp.thumbnail_path || fp.thumbnail_data)
     );
 
-    if (candidateFingerprints.length === 0 || !hasPersistedThumbnails) {
+    if (isDirectAudioUrl && candidateFingerprints.length === 0) {
+      log(`Direct audio-only stream detected; skipping video keyframe extraction and proceeding directly to acoustic fingerprinting.`);
+    } else if (candidateFingerprints.length === 0 || !hasPersistedThumbnails) {
       let mediaSourceToExtract = probeResult.resolvedMediaUrl || candidate.media_url || candidate.source_url;
       if (candidate.file_path && fs.existsSync(candidate.file_path)) {
         mediaSourceToExtract = candidate.file_path;
@@ -304,55 +349,114 @@ export class VerifierEngine {
         db.insertCandidateFingerprints(candidateFingerprints);
         log(`Decoded ${candidateFingerprints.length} genuine keyframes across entire candidate video with 64-bit multi-feature perceptual hashes and persisted frame thumbnails.`);
       } else if (candidateFingerprints.length === 0) {
-        log(`No decodable video keyframes could be extracted from "${mediaSourceToExtract}". Candidate remains unverified (MEDIA_DETECTED).`);
-        db.updateCandidateVerification(candidate.id, {
-          pipeline_status: 'MEDIA_DETECTED',
-          acquisition_status: 'ACCESSIBLE_UNVERIFIED_MEDIA',
-          final_url: finalUrl,
-          final_domain: finalDomain,
-          crawl_status: crawlStatus,
-          candidate_classification: 'VIDEO_ASSET',
-          asset_kind: 'DISCOVERED_PAGE',
-          platform: platformName,
-          media_url: probeResult.resolvedMediaUrl,
-          reachability_code: reachabilityCode,
-          reachability_latency_ms: latencyMs,
-          media_type: mediaType,
-          media_resolution: mediaResolution,
-          media_duration_sec: mediaDuration,
-          is_live_stream: isLive,
-          source_category: adapter.sourceCategory,
-          raw_headers_json: JSON.stringify(rawHeaders),
-          research_relevance_score: candidateResearchEval.research_relevance_score,
-          identity_relationship: candidateResearchEval.identity_relationship,
-          detected_identity_json: JSON.stringify(candidateResearchEval),
-          verification_logs: logs.join('\n'),
-          last_inspected_at: new Date().toISOString()
-        });
-
-        return {
-          candidate: db.getCandidateById(candidate.id)!,
-          evidenceRecord: null,
-          logs
-        };
+        log(`No decodable video keyframes could be extracted from "${mediaSourceToExtract}". Checking independent candidate audio stream...`);
       }
     } else {
       log(`Loaded ${candidateFingerprints.length} existing candidate keyframe fingerprints with persisted thumbnails.`);
     }
 
+    // -------------------------------------------------------------
+    // Step 3b: Independent Candidate Audio Extraction (Full-Duration Chunked)
+    // Runs independently of visual extraction so audio-only media or visually
+    // unextractable streams can still be verified acoustically, while HTML
+    // player pages and blocked URLs are reported honestly.
+    // -------------------------------------------------------------
+    const candidateAudioResult = await AudioPipeline.extractCandidateAudioSafely({
+      candidate,
+      resolvedMediaUrl: probeResult.resolvedMediaUrl,
+      mediaType,
+      reachabilityCode,
+      mediaDurationSec: mediaDuration || candidate.media_duration_sec,
+      log
+    });
+    const candidateAudioFps: AudioFingerprint[] = candidateAudioResult.fingerprints;
+
+    if (candidateFingerprints.length === 0 && candidateAudioFps.length === 0) {
+      log(`Neither video keyframes nor decodable audio segments could be extracted. Candidate remains unverified (MEDIA_DETECTED).`);
+      db.updateCandidateVerification(candidate.id, {
+        pipeline_status: 'MEDIA_DETECTED',
+        acquisition_status: 'ACCESSIBLE_UNVERIFIED_MEDIA',
+        final_url: finalUrl,
+        final_domain: finalDomain,
+        crawl_status: crawlStatus,
+        candidate_classification: 'VIDEO_ASSET',
+        asset_kind: 'DISCOVERED_PAGE',
+        platform: platformName,
+        media_url: probeResult.resolvedMediaUrl,
+        reachability_code: reachabilityCode,
+        reachability_latency_ms: latencyMs,
+        media_type: mediaType,
+        media_resolution: mediaResolution,
+        media_duration_sec: mediaDuration,
+        is_live_stream: isLive,
+        source_category: adapter.sourceCategory,
+        raw_headers_json: JSON.stringify(rawHeaders),
+        research_relevance_score: candidateResearchEval.research_relevance_score,
+        identity_relationship: candidateResearchEval.identity_relationship,
+        detected_identity_json: JSON.stringify(candidateResearchEval),
+        verification_logs: logs.join('\n'),
+        last_inspected_at: new Date().toISOString()
+      });
+
+      return {
+        candidate: db.getCandidateById(candidate.id)!,
+        evidenceRecord: null,
+        logs
+      };
+    }
+
     pipelineStatus = 'ACQUIRED';
 
     // -------------------------------------------------------------
-    // Step 4: Separate Visual Frame Comparison & Metadata/Context Assessment
+    // Step 4: Independent Visual & Audio Comparison + Metadata/Context Assessment
     // -------------------------------------------------------------
     let evidence: EvidenceRecord | null = null;
     let acqStatus = 'ACQUIRED_FRAMES_EXTRACTED';
+
+    let referenceAudioFps: AudioFingerprint[] = reference
+      ? db.getReferenceAudioFingerprints(reference.id)
+      : [];
+
+    if (reference && (reference.status === 'REGISTERED' || reference.status === 'FINGERPRINTED')) {
+      const refLocalFile = db.resolveExistingReferenceVideoPath(reference);
+      if (refLocalFile) {
+        const refAudioCursor = db.getReferenceAudioResumeCursor(reference.id, reference.duration_sec, 2);
+        if (referenceAudioFps.length === 0) {
+          // Await extraction for references up to 15 minutes; stream in background for multi-hour references
+          const awaitRefAudio = !reference.duration_sec || reference.duration_sec <= 900;
+          await AudioPipeline.ensureReferenceAudioExtracted(reference.id, {
+            intervalSec: 2,
+            forceReplace: false,
+            awaitCompletion: awaitRefAudio,
+            sourceMediaPath: refLocalFile
+          });
+          referenceAudioFps = db.getReferenceAudioFingerprints(reference.id);
+          if (referenceAudioFps.length > 0) {
+            log(`[Stage 4 Audio Fingerprinting] Ready with ${referenceAudioFps.length} persisted reference audio segments for "${reference.title}".`);
+          }
+        } else if (!refAudioCursor.isComplete && !AudioPipeline.isExtractingReference(reference.id)) {
+          // Safely trigger background incremental resumption without blocking candidate verification
+          void AudioPipeline.ensureReferenceAudioExtracted(reference.id, {
+            intervalSec: 2,
+            forceReplace: false,
+            awaitCompletion: false,
+            sourceMediaPath: refLocalFile
+          });
+        }
+      }
+    }
 
     const hasValidReferenceFingerprints = Boolean(
       reference &&
       (reference.status === 'REGISTERED' || reference.status === 'FINGERPRINTED') &&
       referenceFingerprints.length > 0
     );
+    const hasValidReferenceAudio = Boolean(
+      reference &&
+      (reference.status === 'REGISTERED' || reference.status === 'FINGERPRINTED') &&
+      referenceAudioFps.length > 0
+    );
+    const hasValidReferenceMedia = hasValidReferenceFingerprints || hasValidReferenceAudio;
 
     const candidateWithPlatform: CandidateItem = {
       ...candidate,
@@ -377,28 +481,21 @@ export class VerifierEngine {
     let metaRelScore: number | undefined;
     let overallAssessmentState: EvidenceRecord['overall_assessment'] = 'INSUFFICIENT_EVIDENCE';
 
-    if (hasValidReferenceFingerprints && reference) {
+    if (hasValidReferenceMedia && reference) {
       pipelineStatus = 'ANALYZED';
       const isLiveSportsContext = reference.asset_type === 'LIVE_SPORTS' || isLive;
       log(
-        `Running all-to-all (R×C) perceptual 64-bit dHash sequence comparison against fingerprinted reference "${reference.title}" (${referenceFingerprints.length} reference frames × ${candidateFingerprints.length} candidate frames, mode=${isLiveSportsContext ? 'LIVE_SPORTS_MULTI_OFFSET' : 'STANDARD'})...`
+        `Running independent visual (${referenceFingerprints.length} ref × ${candidateFingerprints.length} cand frames) & audio (${referenceAudioFps.length} ref × ${candidateAudioFps.length} cand segments) comparison against "${reference.title}" (mode=${isLiveSportsContext ? 'LIVE_SPORTS_MULTI_OFFSET' : 'STANDARD'})...`
       );
 
-      let candidateAudioFps: AudioFingerprint[] = [];
-      let referenceAudioFps: AudioFingerprint[] = [];
+      let effectiveAudioSourceStatus: AudioMatchMetrics['audio_source_status'] =
+        candidateAudioResult.audioSourceStatus;
+      let effectiveAudioStatusReason: string = candidateAudioResult.audioStatusReason;
 
-      const candLocalFile = candidate.file_path && fs.existsSync(candidate.file_path) ? candidate.file_path : null;
-      const refLocalFile = reference.file_path && fs.existsSync(reference.file_path) ? reference.file_path : null;
-
-      if (candLocalFile && refLocalFile) {
-        candidateAudioFps = await FingerprintEngine.extractAudioFingerprints(candLocalFile, {
-          intervalSec: 2,
-          maxDurationSec: 16
-        });
-        referenceAudioFps = await FingerprintEngine.extractAudioFingerprints(refLocalFile, {
-          intervalSec: 2,
-          maxDurationSec: 16
-        });
+      if (candidateAudioFps.length > 0 && referenceAudioFps.length === 0) {
+        effectiveAudioSourceStatus = 'REFERENCE_AUDIO_UNAVAILABLE';
+        effectiveAudioStatusReason =
+          'Candidate audio was extracted, but reference audio fingerprints are not available for acoustic comparison.';
       }
 
       const comparison = FingerprintEngine.compareFingerprintSequences(
@@ -411,9 +508,17 @@ export class VerifierEngine {
           referenceDurationSec: reference.duration_sec,
           candidateDurationSec: mediaDuration || candidate.media_duration_sec,
           candidateAudioFps: candidateAudioFps.length > 0 ? candidateAudioFps : undefined,
-          referenceAudioFps: referenceAudioFps.length > 0 ? referenceAudioFps : undefined
+          referenceAudioFps: referenceAudioFps.length > 0 ? referenceAudioFps : undefined,
+          audioSourceStatus: effectiveAudioSourceStatus,
+          audioStatusReason: effectiveAudioStatusReason
         }
       );
+
+      if (comparison.audioMatch) {
+        log(
+          `[Stage 5 Audio Verification] Status=${comparison.audioMatch.audio_match_status || 'UNAVAILABLE'}, Modality=${comparison.audioMatch.verification_modality || 'NONE'}, AudioSim=${comparison.audioMatch.audio_similarity_pct}%, AudioConf=${((comparison.audioMatch.audio_confidence_score ?? 0) * 100).toFixed(1)}%, MatchedSegments=${comparison.audioMatch.matched_segments_count ?? 0}/${comparison.audioMatch.total_compared_segments ?? candidateAudioFps.length}, BestAudioOffset=${comparison.audioMatch.best_temporal_offset_sec ?? 0}s, MinAudioHamming=${comparison.audioMatch.min_audio_hamming_dist ?? 64} bits.${comparison.audioMatch.audio_status_reason ? ` Reason: ${comparison.audioMatch.audio_status_reason}` : ''}`
+        );
+      }
 
       const metaAssessment = FingerprintEngine.assessMetadataAndContext({
         candidate: candidateWithPlatform,
@@ -424,7 +529,8 @@ export class VerifierEngine {
         visualSimilarityScore: comparison.visualSimilarityScore,
         matchedFramesCount: comparison.matchedFramesCount,
         minHammingDist: comparison.minHammingDist,
-        confidenceScore: comparison.confidenceScore
+        confidenceScore: comparison.confidenceScore,
+        audioMatch: comparison.audioMatch
       });
 
       visualSimScore = comparison.visualSimilarityScore;
@@ -442,7 +548,7 @@ export class VerifierEngine {
         : 'ANALYZED_NO_PERCEPTUAL_MATCH';
 
       log(
-        `Perceptual & Context Analysis complete: Overall=${overallAssessmentState}, Identity=${candidateResearchEval.identity_relationship}, ResearchRel=${(candidateResearchEval.research_relevance_score * 100).toFixed(0)}%, VisualSim=${((visualSimScore ?? 0) * 100).toFixed(1)}%, MinHammingDist=${comparison.minHammingDist} bits (${comparison.matchedFramesCount}/${comparison.totalComparedFrames} frames within threshold, RefCoverage=${comparison.coverageMetrics.reference_coverage_pct}%, CandCoverage=${comparison.coverageMetrics.candidate_coverage_pct}%)`
+        `Perceptual & Context Analysis complete: Overall=${overallAssessmentState}, Modality=${comparison.audioMatch?.verification_modality || 'VISUAL_ONLY'}, Identity=${candidateResearchEval.identity_relationship}, ResearchRel=${(candidateResearchEval.research_relevance_score * 100).toFixed(0)}%, VisualSim=${((visualSimScore ?? 0) * 100).toFixed(1)}%, AudioSim=${(comparison.audioMatch?.audio_similarity_pct ?? 0).toFixed(1)}%, MinHammingDist=${comparison.minHammingDist} bits (${comparison.matchedFramesCount}/${comparison.totalComparedFrames} frames within threshold, RefCoverage=${comparison.coverageMetrics.reference_coverage_pct}%, CandCoverage=${comparison.coverageMetrics.candidate_coverage_pct}%)`
       );
 
       const custodySeal = FingerprintEngine.generateCustodySeal({
@@ -582,8 +688,20 @@ export class VerifierEngine {
       .split(',')
       .map(s => s.trim())
       .filter(Boolean);
-    if (overallAssessmentState === 'MATCH_FOUND' && !existingMethods.includes('frame_match')) {
+    if (
+      overallAssessmentState === 'MATCH_FOUND' &&
+      (evidence?.matched_frames_count ?? 0) > 0 &&
+      !existingMethods.includes('frame_match')
+    ) {
       existingMethods.push('frame_match');
+    }
+    if (
+      evidence?.audio_match?.has_audio &&
+      evidence.audio_match.audio_match_status === 'MATCHED' &&
+      (evidence.audio_match.matched_segments_count ?? 0) >= 2 &&
+      !existingMethods.includes('audio_match')
+    ) {
+      existingMethods.push('audio_match');
     }
     const updatedMatchMethod = Array.from(new Set(existingMethods)).join(', ');
 
@@ -630,6 +748,10 @@ export class VerifierEngine {
       last_inspected_at: new Date().toISOString()
     });
 
+    try {
+      DomainIntelligenceEngine.syncRegistryFromDatabase(db);
+    } catch {}
+
     return {
       candidate: db.getCandidateById(candidate.id)!,
       evidenceRecord: evidence,
@@ -668,7 +790,15 @@ Hosting Domain: ${evidence.candidate_domain}
 Algorithmic Match Classification: ${evidence.match_classification || 'FULL_COPY'}
 Match Confidence Score: ${(((evidence.confidence_score ?? (evidence as any).confidenceScore ?? 0)) * 100).toFixed(2)}%
 Perceptual Distance: ${evidence.min_hamming_dist} bits Hamming variation (Threshold <= 12)
-Audio Spectral Verification: ${evidence.audio_match?.has_audio ? `${evidence.audio_match.audio_similarity_pct.toFixed(1)}% acoustic match` : 'Video perceptual match verified'}
+Audio Spectral Verification: ${
+      evidence.audio_match?.audio_match_status === 'MATCHED'
+        ? `${evidence.audio_match.audio_similarity_pct.toFixed(1)}% acoustic match (${evidence.audio_match.matched_segments_count ?? 0} aligned segments, offset ${evidence.audio_match.best_temporal_offset_sec ?? 0}s)`
+        : evidence.audio_match?.audio_match_status === 'NO_MATCH'
+        ? 'No acoustic match confirmed (0.0%)'
+        : evidence.audio_match?.audio_status_reason
+        ? `Audio verification unavailable (${evidence.audio_match.audio_status_reason})`
+        : 'Video perceptual match verified'
+    }
 Verified Aligned Frames: ${evidence.matched_frames_count} frames confirmed
 
 4. GOOD FAITH STATEMENT:

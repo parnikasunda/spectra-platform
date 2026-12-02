@@ -26,16 +26,64 @@ export class WebCrawlerAdapter implements SourceAdapter {
   }
 
   /**
-   * Executes a live search query via Google Custom Search API (if configured) or DuckDuckGo HTML endpoint.
+   * Detects anti-bot, CAPTCHA, or rate-limit challenge responses from HTML search endpoints.
+   */
+  public static detectSearchBlockStatus(
+    httpStatus: number,
+    html: string
+  ): { status: 'BLOCKED' | 'RATE_LIMITED'; reason: string } | null {
+    const lower = html.toLowerCase();
+    const hasRateLimitCue =
+      httpStatus === 429 ||
+      /too many requests|rate[- ]?limit|slow down|temporarily blocked/i.test(lower);
+    if (hasRateLimitCue) {
+      return {
+        status: 'RATE_LIMITED',
+        reason: `HTTP ${httpStatus} rate-limit response from upstream search provider`
+      };
+    }
+
+    const hasBotChallengeCue =
+      httpStatus === 202 ||
+      httpStatus === 403 ||
+      /anomaly-modal|anomaly\.js|bots use duckduckgo|cc=botnet|captcha|verify you are human|challenge-form|cf-turnstile|unusual traffic/i.test(
+        lower
+      );
+    if (hasBotChallengeCue) {
+      return {
+        status: 'BLOCKED',
+        reason:
+          httpStatus === 202
+            ? 'HTTP 202 anti-bot/CAPTCHA challenge returned by DuckDuckGo HTML endpoint'
+            : `HTTP ${httpStatus} anti-bot/CAPTCHA challenge returned by upstream search provider`
+      };
+    }
+
+    return null;
+  }
+
+  /**
+   * Executes a live search query via configured Google Custom Search JSON API
+   * (GOOGLE_SEARCH_API_KEY + GOOGLE_SEARCH_CX) or DuckDuckGo HTML endpoint.
+   * Explicitly distinguishes BLOCKED / RATE_LIMITED responses from genuine NO_RESULTS.
    */
   public static async searchLiveWeb(
     searchQuery: string,
     maxResults: number = 8
-  ): Promise<{ items: { url: string; title: string; domain: string }[]; providerUsed: string; error?: string }> {
-    const googleKey = process.env.GOOGLE_SEARCH_API_KEY;
-    const googleCx = process.env.GOOGLE_SEARCH_CX;
+  ): Promise<{
+    items: { url: string; title: string; domain: string }[];
+    providerUsed: string;
+    status: 'LIVE_OK' | 'NO_RESULTS' | 'BLOCKED' | 'RATE_LIMITED' | 'NETWORK_ERROR';
+    httpStatus?: number;
+    error?: string;
+  }> {
+    const googleKey = process.env.GOOGLE_SEARCH_API_KEY?.trim();
+    const googleCx = process.env.GOOGLE_SEARCH_CX?.trim();
+    let cseFailureNote: string | undefined;
+    let cseFailureStatus: 'BLOCKED' | 'RATE_LIMITED' | 'NETWORK_ERROR' | undefined;
+    let cseHttpStatus: number | undefined;
 
-    // 1. Try Google Custom Search JSON API if credentials are configured
+    // 1. Try existing supported configurable provider: Google Custom Search JSON API
     if (googleKey && googleCx) {
       try {
         const cseUrl = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(googleKey)}&cx=${encodeURIComponent(googleCx)}&q=${encodeURIComponent(searchQuery)}&num=${Math.min(10, maxResults)}`;
@@ -55,12 +103,32 @@ export class WebCrawlerAdapter implements SourceAdapter {
               } catch {}
               return { url: String(it.link), title: String(it.title).trim(), domain };
             });
-          return { items, providerUsed: 'Google Custom Search API' };
+          return {
+            items,
+            providerUsed: 'Google Custom Search API',
+            status: items.length > 0 ? 'LIVE_OK' : 'NO_RESULTS',
+            httpStatus: res.status
+          };
         }
-      } catch {}
+
+        cseHttpStatus = res.status;
+        if (res.status === 429) {
+          cseFailureStatus = 'RATE_LIMITED';
+          cseFailureNote = 'Google Custom Search API returned HTTP 429 (quota/rate limit exceeded)';
+        } else if (res.status === 403) {
+          cseFailureStatus = 'BLOCKED';
+          cseFailureNote = 'Google Custom Search API returned HTTP 403 (access/key rejected)';
+        } else {
+          cseFailureStatus = 'NETWORK_ERROR';
+          cseFailureNote = `Google Custom Search API returned HTTP ${res.status}`;
+        }
+      } catch (err: any) {
+        cseFailureStatus = 'NETWORK_ERROR';
+        cseFailureNote = `Google Custom Search API request failed: ${err.message}`;
+      }
     }
 
-    // 2. Live DuckDuckGo HTML Search (works without API keys)
+    // 2. Live DuckDuckGo HTML Search (no-key fallback)
     try {
       const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(searchQuery)}`;
       const controller = new AbortController();
@@ -75,11 +143,21 @@ export class WebCrawlerAdapter implements SourceAdapter {
       });
       clearTimeout(timer);
 
+      const html = await res.text();
+
       if (!res.ok) {
-        return { items: [], providerUsed: 'DuckDuckGo HTML Search', error: `HTTP ${res.status}` };
+        const blockCheck = WebCrawlerAdapter.detectSearchBlockStatus(res.status, html);
+        const status = blockCheck ? blockCheck.status : 'NETWORK_ERROR';
+        const errMsg = blockCheck ? blockCheck.reason : `HTTP ${res.status}`;
+        return {
+          items: [],
+          providerUsed: 'DuckDuckGo HTML Search',
+          status,
+          httpStatus: res.status,
+          error: cseFailureNote ? `${cseFailureNote}; fallback ${errMsg}` : errMsg
+        };
       }
 
-      const html = await res.text();
       const regex = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
       const items: { url: string; title: string; domain: string }[] = [];
       const seen = new Set<string>();
@@ -125,9 +203,35 @@ export class WebCrawlerAdapter implements SourceAdapter {
         if (items.length >= maxResults) break;
       }
 
-      return { items, providerUsed: 'DuckDuckGo Live Web Search' };
+      // CRITICAL: HTTP 202 is treated as res.ok=true by Fetch API, and DuckDuckGo returns
+      // HTTP 202 with an anomaly/CAPTCHA page and zero result__a anchors. Never misreport as NO_RESULTS!
+      if (items.length === 0) {
+        const blockCheck = WebCrawlerAdapter.detectSearchBlockStatus(res.status, html);
+        if (blockCheck) {
+          return {
+            items: [],
+            providerUsed: 'DuckDuckGo HTML Search',
+            status: blockCheck.status,
+            httpStatus: res.status,
+            error: cseFailureNote ? `${cseFailureNote}; fallback ${blockCheck.reason}` : blockCheck.reason
+          };
+        }
+      }
+
+      return {
+        items,
+        providerUsed: 'DuckDuckGo Live Web Search',
+        status: items.length > 0 ? 'LIVE_OK' : 'NO_RESULTS',
+        httpStatus: res.status
+      };
     } catch (err: any) {
-      return { items: [], providerUsed: 'DuckDuckGo Live Web Search', error: err.message };
+      return {
+        items: [],
+        providerUsed: cseFailureNote ? 'Google Custom Search API / DuckDuckGo HTML Search' : 'DuckDuckGo Live Web Search',
+        status: cseFailureStatus || 'NETWORK_ERROR',
+        httpStatus: cseHttpStatus,
+        error: cseFailureNote ? `${cseFailureNote}; fallback network error: ${err.message}` : err.message
+      };
     }
   }
 
@@ -144,28 +248,50 @@ export class WebCrawlerAdapter implements SourceAdapter {
         sourceCategory: this.sourceCategory,
         status: 'NO_RESULTS',
         candidatesFound: 0,
+        executedQueries: [],
         message: 'Empty search query.'
       };
       return [];
     }
 
+    const targetIdentity = CandidateResearchEngine.parseReferenceTargetIdentity(
+      { title: options.referenceTitle || cleanQuery },
+      cleanQuery
+    );
+    const baseQueries = YouTubeAdapter.selectDiscoveryQueries(
+      cleanQuery,
+      options.keywordCombinations,
+      3
+    );
     const queriesToRun = Array.from(
-      new Set([
-        `${cleanQuery} watch live stream video`,
-        ...(options.keywordCombinations || []).slice(0, 1)
-      ])
-    ).slice(0, 2);
+      new Set(
+        targetIdentity.contentType === 'LIVE_SPORTS'
+          ? [`${baseQueries[0] || cleanQuery} watch live stream video`, ...baseQueries]
+          : baseQueries
+      )
+    ).slice(0, 3);
 
     const results: DiscoveredItem[] = [];
     const seenUrls = new Set<string>();
+    const executedQueries: string[] = [];
     let lastProviderUsed = 'DuckDuckGo Live Web Search';
+    let lastSearchStatus: 'LIVE_OK' | 'NO_RESULTS' | 'BLOCKED' | 'RATE_LIMITED' | 'NETWORK_ERROR' = 'NO_RESULTS';
+    let lastHttpStatus: number | undefined;
     let lastError: string | undefined;
 
     for (const qStr of queriesToRun) {
       if (results.length >= limit) break;
+      executedQueries.push(qStr);
       const searchResult = await WebCrawlerAdapter.searchLiveWeb(qStr, limit * 2);
       lastProviderUsed = searchResult.providerUsed;
+      lastSearchStatus = searchResult.status;
+      lastHttpStatus = searchResult.httpStatus;
       if (searchResult.error) lastError = searchResult.error;
+
+      // Stop issuing additional queries immediately if upstream search engine is blocking or rate-limiting us
+      if (searchResult.status === 'BLOCKED' || searchResult.status === 'RATE_LIMITED') {
+        break;
+      }
 
       for (const item of searchResult.items) {
         const genericCheck = CandidateResearchEngine.isGenericPlatformTestVideo(
@@ -174,7 +300,11 @@ export class WebCrawlerAdapter implements SourceAdapter {
         );
         if (genericCheck.isGenericTest) continue;
 
-        const relevance = YouTubeAdapter.computeRelevanceScore(item.title, cleanQuery, options.referenceTitle);
+        const relevance = YouTubeAdapter.computeRelevanceScore(
+          item.title,
+          qStr,
+          options.referenceTitle || cleanQuery
+        );
         if (relevance < 0.25) continue;
 
         const uLower = item.url.toLowerCase();
@@ -232,15 +362,41 @@ export class WebCrawlerAdapter implements SourceAdapter {
       }
     }
 
+    const hasGoogleCse = Boolean(process.env.GOOGLE_SEARCH_API_KEY?.trim() && process.env.GOOGLE_SEARCH_CX?.trim());
+    let finalStatus: AdapterDiagnostic['status'];
+    if (results.length > 0) {
+      finalStatus = 'LIVE_OK';
+    } else if (lastSearchStatus === 'BLOCKED' || lastSearchStatus === 'RATE_LIMITED') {
+      finalStatus = lastSearchStatus;
+    } else if (lastSearchStatus === 'NETWORK_ERROR' || lastError) {
+      finalStatus = 'NETWORK_ERROR';
+    } else {
+      finalStatus = 'NO_RESULTS';
+    }
+
+    const cseHint =
+      (finalStatus === 'BLOCKED' || finalStatus === 'RATE_LIMITED') && !hasGoogleCse
+        ? ' Configure existing GOOGLE_SEARCH_API_KEY & GOOGLE_SEARCH_CX to enable Google Custom Search JSON API.'
+        : '';
+
     this.lastDiagnostic = {
       adapterId: this.id,
       adapterName: this.name,
       sourceCategory: this.sourceCategory,
-      status: lastError && results.length === 0 ? 'NETWORK_ERROR' : (results.length > 0 ? 'LIVE_OK' : 'NO_RESULTS'),
+      status: finalStatus,
       candidatesFound: results.length,
-      message: lastError && results.length === 0
-        ? `${lastProviderUsed} error: ${lastError}`
-        : `${lastProviderUsed}: searched ${queriesToRun.length} query variation(s), discovered ${results.length} relevant web page(s).`
+      requiresCredentials: (finalStatus === 'BLOCKED' || finalStatus === 'RATE_LIMITED') && !hasGoogleCse,
+      executedQueries,
+      httpStatus: lastHttpStatus,
+      providerUsed: lastProviderUsed,
+      message:
+        results.length > 0
+          ? `${lastProviderUsed}: searched ${executedQueries.length} query variation(s), discovered ${results.length} relevant web page(s).`
+          : finalStatus === 'BLOCKED' || finalStatus === 'RATE_LIMITED'
+          ? `${lastProviderUsed} ${finalStatus}: ${lastError || `HTTP ${lastHttpStatus || 'unknown'}`}.${cseHint}`
+          : lastError
+          ? `${lastProviderUsed} error: ${lastError}`
+          : `${lastProviderUsed}: searched ${executedQueries.length} query variation(s), discovered 0 relevant web page(s).`
     };
 
     return results;

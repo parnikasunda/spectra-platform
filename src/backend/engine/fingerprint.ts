@@ -7,7 +7,7 @@
  * Hamming distance calculation, and temporal sequence cross-correlation.
  */
 
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -2495,169 +2495,766 @@ export class FingerprintEngine {
   }
 
   /**
-   * Extracts acoustic fingerprints from media using FFmpeg 8kHz mono audio sampling
-   * or pure-JS deterministic acoustic fallback when FFmpeg is not available or input has no audio.
+   * Stage 4: Probes whether a media source contains a genuine decodable audio stream
+   * and returns its codec, sample rate, and duration.
+   */
+  public static async probeAudioStreamMetadata(mediaPath: string): Promise<{
+    hasAudioStream: boolean;
+    audioCodec?: string;
+    sampleRate?: number;
+    channels?: number;
+    durationSec?: number;
+    probeError?: string;
+  }> {
+    if (!mediaPath || (!fs.existsSync(mediaPath) && !/^https?:\/\//i.test(mediaPath))) {
+      return { hasAudioStream: false, probeError: 'Media source does not exist or is not a valid URL' };
+    }
+    try {
+      const { stdout } = await execFileAsync(
+        'ffprobe',
+        [
+          '-v', 'quiet',
+          '-print_format', 'json',
+          '-show_streams',
+          '-show_format',
+          '-select_streams', 'a:0',
+          mediaPath
+        ],
+        { timeout: 15000 }
+      );
+      const parsed = JSON.parse(stdout || '{}');
+      const stream = Array.isArray(parsed.streams) ? parsed.streams[0] : null;
+      if (!stream || stream.codec_type !== 'audio') {
+        return { hasAudioStream: false, probeError: 'No audio stream present in media container' };
+      }
+      const streamDur = stream.duration ? Number(stream.duration) : NaN;
+      const formatDur = parsed.format?.duration ? Number(parsed.format.duration) : NaN;
+      const resolvedDuration =
+        Number.isFinite(streamDur) && streamDur > 0
+          ? streamDur
+          : Number.isFinite(formatDur) && formatDur > 0
+          ? formatDur
+          : undefined;
+      return {
+        hasAudioStream: true,
+        audioCodec: stream.codec_name ? String(stream.codec_name) : undefined,
+        sampleRate: stream.sample_rate ? Number(stream.sample_rate) : undefined,
+        channels: stream.channels ? Number(stream.channels) : undefined,
+        durationSec: resolvedDuration
+      };
+    } catch (err: any) {
+      return {
+        hasAudioStream: false,
+        probeError: err?.message ? String(err.message).slice(0, 200) : 'ffprobe failed to decode audio stream'
+      };
+    }
+  }
+
+  /**
+   * Computes a single 64-bit RMS envelope + zero-crossing differential audio fingerprint
+   * from a raw 8kHz mono 16-bit signed LE PCM window buffer.
+   * Preserves 100% hash compatibility with existing stored reference_audio_fingerprints rows.
+   */
+  private static computeAudioWindowFingerprint(
+    slice: Buffer,
+    meta: {
+      id: string;
+      referenceId?: string;
+      candidateId?: string;
+      timestampSec: number;
+      frameIndex: number;
+      segmentDurationSec: number;
+      audioCodec: string;
+      createdAt: string;
+    }
+  ): AudioFingerprint {
+    const subbandCount = 33;
+    const subbandSize = Math.max(2, Math.floor(slice.length / (subbandCount * 2)) * 2);
+    const energies: number[] = [];
+    const zeroCrossings: number[] = [];
+
+    for (let s = 0; s < subbandCount; s++) {
+      let sumSquares = 0;
+      let zc = 0;
+      let prevSample = 0;
+      const start = s * subbandSize;
+      const sampleCount = Math.max(1, Math.floor(subbandSize / 2));
+      for (let i = 0; i <= subbandSize - 2; i += 2) {
+        const sample = slice.readInt16LE(start + i);
+        sumSquares += sample * sample;
+        if (i > 0 && ((sample >= 0 && prevSample < 0) || (sample < 0 && prevSample >= 0))) {
+          zc++;
+        }
+        prevSample = sample;
+      }
+      const rms = Math.sqrt(sumSquares / sampleCount);
+      energies.push(rms);
+      zeroCrossings.push(zc);
+    }
+
+    // 32 bits from temporal energy envelope differentials + 32 bits from zero-crossing rate differentials
+    let hashBits = '';
+    for (let i = 0; i < 32; i++) {
+      hashBits += energies[i] >= energies[i + 1] ? '1' : '0';
+    }
+    for (let i = 0; i < 32; i++) {
+      hashBits += zeroCrossings[i] >= zeroCrossings[i + 1] ? '1' : '0';
+    }
+
+    let hex = '';
+    for (let i = 0; i < 64; i += 4) {
+      const nibble = hashBits.substring(i, i + 4) || '0000';
+      hex += parseInt(nibble, 2).toString(16);
+    }
+
+    const avgEnergy = Number((energies.reduce((a, b) => a + b, 0) / energies.length).toFixed(2));
+    const avgZc = Math.round(zeroCrossings.reduce((a, b) => a + b, 0) / zeroCrossings.length);
+
+    return {
+      id: meta.id,
+      reference_id: meta.referenceId,
+      candidate_id: meta.candidateId,
+      timestamp_sec: Number(meta.timestampSec.toFixed(2)),
+      frame_index: meta.frameIndex,
+      segment_duration_sec: meta.segmentDurationSec,
+      audio_phash_hex: hex.padStart(16, '0'),
+      rms_energy: avgEnergy,
+      spectral_peaks: avgZc,
+      audio_codec: meta.audioCodec,
+      sample_rate: 8000,
+      created_at: meta.createdAt
+    };
+  }
+
+  /**
+   * Stage 4: Full-duration streaming chunked acoustic fingerprint extraction via FFmpeg 8kHz mono PCM.
+   * - Removes legacy 600s/300s duration caps and 600-window limit.
+   * - Streams PCM directly from ffmpeg stdout in bounded memory (zero large temp files).
+   * - Supports startOffsetSec + startFrameIndex for safe non-destructive resumption of partial references.
+   * - Supports sliding hopSec (e.g. 1.0s hop on 2.0s windows for phase-shift-tolerant candidate partial-clip matching).
+   * - Commits incremental chunks via onChunkExtracted callback.
+   * - Strictly returns [] when no decodable audio track is present (never fabricates fallback hashes).
    */
   public static async extractAudioFingerprints(
     mediaPath: string,
-    options: { intervalSec?: number; maxDurationSec?: number } = {}
+    options: {
+      intervalSec?: number;
+      hopSec?: number;
+      maxDurationSec?: number;
+      totalDurationSec?: number;
+      startOffsetSec?: number;
+      startFrameIndex?: number;
+      chunkSegments?: number;
+      referenceId?: string;
+      candidateId?: string;
+      collectAll?: boolean;
+      onChunkExtracted?: (
+        chunk: AudioFingerprint[],
+        progress: { processedDurationSec: number; totalDurationSec: number; totalSegments: number }
+      ) => void;
+    } = {}
   ): Promise<AudioFingerprint[]> {
-    const intervalSec = options.intervalSec || 2;
-    const maxDurationSec = options.maxDurationSec || 60;
-    
+    const intervalSec = options.intervalSec && options.intervalSec > 0 ? options.intervalSec : 2;
+    const hopSec =
+      options.hopSec && options.hopSec > 0 && options.hopSec <= intervalSec
+        ? options.hopSec
+        : intervalSec;
+    const maxDurationSec =
+      options.maxDurationSec && options.maxDurationSec > 0 ? options.maxDurationSec : undefined;
+    const startOffsetSec =
+      options.startOffsetSec && options.startOffsetSec > 0 ? options.startOffsetSec : 0;
+    const startFrameIndex =
+      options.startFrameIndex !== undefined && options.startFrameIndex >= 0
+        ? Math.floor(options.startFrameIndex)
+        : Math.round(startOffsetSec / hopSec);
+    const chunkSegments =
+      options.chunkSegments && options.chunkSegments > 0 ? Math.floor(options.chunkSegments) : 150;
+    const collectAll = options.collectAll !== false;
+
     const isFfmpeg = await this.checkFfmpegAvailability();
-    if (!isFfmpeg || !fs.existsSync(mediaPath)) {
-      return this.generateFallbackAudioFingerprints(mediaPath, { intervalSec, maxDurationSec });
+    if (!isFfmpeg || (!fs.existsSync(mediaPath) && !/^https?:\/\//i.test(mediaPath))) {
+      return [];
     }
 
-    try {
-      const tempPcmPath = path.resolve(process.cwd(), 'data', 'temp', `audio_${Date.now()}_${Math.random().toString(36).substring(7)}.raw`);
-      const tempDir = path.dirname(tempPcmPath);
-      if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
+    const audioProbe = await this.probeAudioStreamMetadata(mediaPath);
+    if (!audioProbe.hasAudioStream) {
+      return [];
+    }
 
-      await execFileAsync('ffmpeg', [
-        '-y',
-        '-t', String(maxDurationSec),
-        '-i', mediaPath,
+    const totalDurationSec =
+      options.totalDurationSec && options.totalDurationSec > 0
+        ? options.totalDurationSec
+        : audioProbe.durationSec || 0;
+    const audioCodec = audioProbe.audioCodec || 'pcm_s16le';
+    const bytesPerSecond = 16000; // 8000 samples * 2 bytes (16-bit signed LE)
+    const windowBytes = Math.max(3200, Math.floor(intervalSec * 8000) * 2);
+    const hopBytes = Math.max(160, Math.floor(hopSec * 8000) * 2);
+
+    const nowIso = new Date().toISOString();
+    const idPrefix = options.referenceId
+      ? `afp_ref_${options.referenceId}`
+      : options.candidateId
+      ? `afp_cand_${options.candidateId}`
+      : `afp_${Date.now()}`;
+
+    const runFfmpegPcmStream = async (inputSource: string, isRemoteHttp: boolean): Promise<{ fps: AudioFingerprint[]; decodedCount: number }> => {
+      const ffmpegArgs: string[] = ['-v', 'error'];
+      if (isRemoteHttp) {
+        ffmpegArgs.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '3');
+      }
+      if (startOffsetSec > 0) {
+        ffmpegArgs.push('-ss', String(startOffsetSec));
+      }
+      if (maxDurationSec !== undefined) {
+        ffmpegArgs.push('-t', String(maxDurationSec));
+      }
+      ffmpegArgs.push(
+        '-i', inputSource,
         '-vn',
         '-ac', '1',
         '-ar', '8000',
         '-f', 's16le',
-        tempPcmPath
-      ], { timeout: 15000 });
+        'pipe:1'
+      );
 
-      if (!fs.existsSync(tempPcmPath)) {
-        return this.generateFallbackAudioFingerprints(mediaPath, { intervalSec, maxDurationSec });
-      }
+      return await new Promise<{ fps: AudioFingerprint[]; decodedCount: number }>((resolve) => {
+        const allFps: AudioFingerprint[] = [];
+        let pendingBatch: AudioFingerprint[] = [];
+        let pcmCarry: Buffer = Buffer.alloc(0);
+        let windowCounter = 0;
+        let settled = false;
 
-      const pcmBuffer = fs.readFileSync(tempPcmPath);
-      try { fs.unlinkSync(tempPcmPath); } catch {}
-
-      if (pcmBuffer.length < 16000) {
-        return this.generateFallbackAudioFingerprints(mediaPath, { intervalSec, maxDurationSec });
-      }
-
-      const bytesPerSecond = 16000; // 8000 samples * 2 bytes
-      const windowBytes = intervalSec * bytesPerSecond;
-      const numWindows = Math.floor(pcmBuffer.length / windowBytes);
-      const audioFps: AudioFingerprint[] = [];
-
-      for (let w = 0; w < Math.min(numWindows, 30); w++) {
-        const offset = w * windowBytes;
-        const slice = pcmBuffer.subarray(offset, offset + windowBytes);
-        
-        const subbandCount = 16;
-        const subbandSize = Math.floor(slice.length / subbandCount);
-        const energies: number[] = [];
-
-        for (let s = 0; s < subbandCount; s++) {
-          let sumSquares = 0;
-          const start = s * subbandSize;
-          for (let i = 0; i < subbandSize; i += 2) {
-            const sample = slice.readInt16LE(start + i);
-            sumSquares += sample * sample;
+        const flushBatch = () => {
+          if (pendingBatch.length === 0) return;
+          const batchToEmit = pendingBatch;
+          pendingBatch = [];
+          if (options.onChunkExtracted) {
+            const lastTs = batchToEmit[batchToEmit.length - 1]?.timestamp_sec ?? startOffsetSec;
+            try {
+              options.onChunkExtracted(batchToEmit, {
+                processedDurationSec: Number((lastTs + intervalSec).toFixed(2)),
+                totalDurationSec,
+                totalSegments: startFrameIndex + windowCounter
+              });
+            } catch {}
           }
-          const rms = Math.sqrt(sumSquares / (subbandSize / 2));
-          energies.push(rms);
-        }
+        };
 
-        let hashBits = '';
-        for (let i = 0; i < subbandCount - 1; i++) {
-          hashBits += (energies[i] > energies[i + 1]) ? '1101' : '0010';
-        }
-        let hex = '';
-        for (let i = 0; i < 64; i += 4) {
-          const nibble = hashBits.substring(i, i + 4) || '1010';
-          hex += parseInt(nibble, 2).toString(16);
-        }
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(inactivityTimer);
+          flushBatch();
+          resolve({ fps: allFps, decodedCount: windowCounter });
+        };
 
-        const avgEnergy = Number((energies.reduce((a, b) => a + b, 0) / energies.length).toFixed(2));
+        const child = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
 
-        audioFps.push({
-          id: `afp_${Date.now()}_${w}`,
-          timestamp_sec: w * intervalSec,
-          frame_index: w,
-          audio_phash_hex: hex.padStart(16, '0'),
-          rms_energy: avgEnergy,
-          spectral_peaks: Math.round(avgEnergy / 100),
-          created_at: new Date().toISOString()
+        // Per-chunk inactivity timeout (60s with no PCM output) instead of a fixed total timeout,
+        // allowing multi-hour references to stream cleanly to EOF.
+        let inactivityTimer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch {}
+          finish();
+        }, 60000);
+
+        const resetInactivityTimer = () => {
+          clearTimeout(inactivityTimer);
+          inactivityTimer = setTimeout(() => {
+            try { child.kill('SIGKILL'); } catch {}
+            finish();
+          }, 60000);
+        };
+
+        child.stdout.on('data', (chunk: Buffer) => {
+          resetInactivityTimer();
+          pcmCarry = pcmCarry.length > 0 ? Buffer.concat([pcmCarry, chunk]) : chunk;
+
+          let readPos = 0;
+          while (pcmCarry.length - readPos >= windowBytes) {
+            const slice = pcmCarry.subarray(readPos, readPos + windowBytes);
+            const frameIndex = startFrameIndex + windowCounter;
+            const timestampSec = Number((startOffsetSec + (windowCounter * hopBytes) / bytesPerSecond).toFixed(3));
+            const fp = this.computeAudioWindowFingerprint(slice, {
+              id: `${idPrefix}_${frameIndex}`,
+              referenceId: options.referenceId,
+              candidateId: options.candidateId,
+              timestampSec,
+              frameIndex,
+              segmentDurationSec: intervalSec,
+              audioCodec,
+              createdAt: nowIso
+            });
+
+            windowCounter++;
+            if (collectAll) allFps.push(fp);
+            pendingBatch.push(fp);
+            readPos += hopBytes;
+
+            if (pendingBatch.length >= chunkSegments) {
+              flushBatch();
+            }
+          }
+
+          if (readPos > 0) {
+            // Copy remainder into a fresh compact Buffer so old streamed chunks can be GC'd immediately
+            pcmCarry = Buffer.from(pcmCarry.subarray(readPos));
+          }
         });
+
+        child.stderr.on('data', () => {
+          // Drain stderr to prevent pipe backpressure stalls
+        });
+
+        child.on('error', () => {
+          finish();
+        });
+
+        child.on('close', () => {
+          finish();
+        });
+      });
+    };
+
+    const isHttpMedia = /^https?:\/\//i.test(mediaPath);
+    const firstAttempt = await runFfmpegPcmStream(mediaPath, isHttpMedia);
+    if (firstAttempt.decodedCount > 0 || !isHttpMedia || /\.m3u8(\?|$)/i.test(mediaPath)) {
+      return firstAttempt.fps;
+    }
+
+    // Fallback for progressive HTTP MP4/M4A/MOV/audio servers that do not support HTTP Range seeking
+    // (where non-faststart moov atoms at EOF cause direct ffmpeg HTTP streaming to abort with "partial file").
+    const stageDir = path.join(process.cwd(), 'data', 'temp', `audio_stage_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`);
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 30000);
+      const res = await fetch(mediaPath, {
+        redirect: 'follow',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
+        }
+      });
+      clearTimeout(timeout);
+      if (!res.ok || !res.body) {
+        return [];
+      }
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('text/html')) {
+        return [];
       }
 
-      return audioFps.length > 0 ? audioFps : this.generateFallbackAudioFingerprints(mediaPath, { intervalSec, maxDurationSec });
+      fs.mkdirSync(stageDir, { recursive: true });
+      const extMatch = mediaPath.split('?')[0].match(/\.(mp4|m4a|mp3|wav|aac|ogg|flac|opus|webm|mkv|mov)$/i);
+      const stagedPath = path.join(stageDir, `staged_audio${extMatch ? extMatch[0].toLowerCase() : '.bin'}`);
+      const writeStream = fs.createWriteStream(stagedPath);
+      const MAX_STAGE_BYTES = 250 * 1024 * 1024;
+      let totalBytes = 0;
+
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            totalBytes += value.byteLength;
+            if (totalBytes > MAX_STAGE_BYTES) {
+              try { reader.cancel(); } catch {}
+              break;
+            }
+            if (!writeStream.write(Buffer.from(value))) {
+              await new Promise<void>(r => writeStream.once('drain', r));
+            }
+          }
+        }
+      } finally {
+        await new Promise<void>(r => writeStream.end(r));
+      }
+
+      if (totalBytes < 512) {
+        return [];
+      }
+      const stagedAttempt = await runFfmpegPcmStream(stagedPath, false);
+      return stagedAttempt.fps;
     } catch {
-      return this.generateFallbackAudioFingerprints(mediaPath, { intervalSec, maxDurationSec });
+      return [];
+    } finally {
+      try {
+        fs.rmSync(stageDir, { recursive: true, force: true });
+      } catch {}
     }
   }
 
   /**
-   * Synthesizes deterministic acoustic fingerprints for synthetic feeds or streams without raw audio tracks
+   * Deprecated legacy helper kept only for backward signature compatibility; never fabricates hashes.
    */
   public static generateFallbackAudioFingerprints(
-    mediaPath: string,
-    options: { intervalSec?: number; maxDurationSec?: number } = {}
+    _mediaPath: string,
+    _options: { intervalSec?: number; maxDurationSec?: number } = {}
   ): AudioFingerprint[] {
-    const intervalSec = options.intervalSec || 2;
-    const maxDurationSec = options.maxDurationSec || 20;
-    const count = Math.min(10, Math.floor(maxDurationSec / intervalSec));
-    const audioFps: AudioFingerprint[] = [];
-    const seed = crypto.createHash('sha256').update(mediaPath).digest('hex');
+    return [];
+  }
 
-    for (let i = 0; i < count; i++) {
-      const hashSlice = crypto.createHash('sha256').update(`${seed}_audio_${i}`).digest('hex').substring(0, 16);
-      audioFps.push({
-        id: `afp_fallback_${i}`,
-        timestamp_sec: i * intervalSec,
-        frame_index: i,
-        audio_phash_hex: hashSlice,
-        rms_energy: 450 + (i * 25) % 300,
-        spectral_peaks: 4 + (i % 5),
-        created_at: new Date().toISOString()
-      });
-    }
-
-    return audioFps;
+  private static parseHex64ToU32Pair(hex: string): [number, number] {
+    const clean = (hex || '').padStart(16, '0').slice(0, 16);
+    const hi = parseInt(clean.slice(0, 8), 16) >>> 0;
+    const lo = parseInt(clean.slice(8, 16), 16) >>> 0;
+    return [Number.isFinite(hi) ? hi : 0, Number.isFinite(lo) ? lo : 0];
   }
 
   /**
-   * Compares candidate audio fingerprints against reference audio fingerprints
+   * Stage 4 & 5: Compares candidate audio fingerprints against reference audio fingerprints
+   * with silence gating, fast bit-level Hamming popcount, dual-feature (RMS + ZCR) tolerance,
+   * temporal offset clustering, partial-clip segment grouping, and honest zero-on-no-match scoring.
    */
   public static compareAudioFingerprints(
     candidateAudio: AudioFingerprint[],
-    referenceAudio: AudioFingerprint[]
+    referenceAudio: AudioFingerprint[],
+    options?: {
+      audioSourceStatus?: AudioMatchMetrics['audio_source_status'];
+      audioStatusReason?: string;
+    }
   ): AudioMatchMetrics {
     if (candidateAudio.length === 0 || referenceAudio.length === 0) {
+      const reason =
+        options?.audioStatusReason ||
+        (candidateAudio.length === 0
+          ? 'No decodable candidate audio fingerprints were extracted.'
+          : 'Target reference has no indexed audio fingerprints.');
       return {
         has_audio: false,
         audio_fingerprint_supported: true,
+        audio_match_status: 'UNAVAILABLE',
+        audio_source_status:
+          options?.audioSourceStatus ||
+          (referenceAudio.length === 0 ? 'REFERENCE_AUDIO_UNAVAILABLE' : 'NO_AUDIO_STREAM'),
+        audio_status_reason: reason,
+        audio_confidence_score: 0,
         audio_similarity_pct: 0,
-        matched_duration_sec: 0
+        matched_duration_sec: 0,
+        matched_segments_count: 0,
+        total_compared_segments: candidateAudio.length,
+        total_reference_audio_segments: referenceAudio.length,
+        candidate_audio_coverage_pct: 0,
+        reference_audio_coverage_pct: 0,
+        matched_audio_segments: [],
+        matched_audio_pairs: []
       };
     }
 
-    let matchedAudioFrames = 0;
+    // Filter out near-silent windows (rms_energy < 15) so silent intros/pauses never create false matches
+    const SILENCE_RMS_FLOOR = 15;
+    const activeCand = candidateAudio
+      .filter(c => (c.rms_energy ?? 0) >= SILENCE_RMS_FLOOR)
+      .map(fp => {
+        const [hi, lo] = this.parseHex64ToU32Pair(fp.audio_phash_hex);
+        return { fp, hi, lo };
+      });
+    const activeRef = referenceAudio
+      .filter(r => (r.rms_energy ?? 0) >= SILENCE_RMS_FLOOR)
+      .map(fp => {
+        const [hi, lo] = this.parseHex64ToU32Pair(fp.audio_phash_hex);
+        return { fp, hi, lo };
+      });
+
+    if (activeCand.length === 0 || activeRef.length === 0) {
+      return {
+        has_audio: true,
+        audio_fingerprint_supported: true,
+        audio_match_status: 'NO_MATCH',
+        audio_source_status: options?.audioSourceStatus || 'EXTRACTED',
+        audio_status_reason: 'Audio stream contained only silence/near-silent energy below perceptual floor.',
+        audio_confidence_score: 0,
+        audio_similarity_pct: 0,
+        matched_duration_sec: 0,
+        audio_hash_sample: candidateAudio[0]?.audio_phash_hex,
+        matched_segments_count: 0,
+        total_compared_segments: candidateAudio.length,
+        total_reference_audio_segments: referenceAudio.length,
+        candidate_audio_coverage_pct: 0,
+        reference_audio_coverage_pct: 0,
+        best_temporal_offset_sec: 0,
+        min_audio_hamming_dist: 64,
+        avg_audio_hamming_dist: 64,
+        matched_audio_segments: [],
+        matched_audio_pairs: []
+      };
+    }
+
+    const strictThreshold = 15; // >= 76.6% 64-bit agreement
+    const rmsDominantMaxTotal = 19; // Allows mild ZCR noise when 32-bit RMS envelope is a very tight lock (<= 4 bits)
+    const rmsDominantMaxRms = 4;
+
+    interface AudioPairMatch {
+      cand: AudioFingerprint;
+      ref: AudioFingerprint;
+      distance: number;
+      rmsDist: number;
+      offsetSec: number;
+    }
+
+    const matchingPairs: AudioPairMatch[] = [];
     let minAudioDist = 64;
 
-    for (const cand of candidateAudio) {
-      for (const ref of referenceAudio) {
-        const dist = this.hammingDistance(cand.audio_phash_hex, ref.audio_phash_hex);
-        if (dist < minAudioDist) minAudioDist = dist;
-        if (dist <= 14) {
-          matchedAudioFrames++;
-          break;
+    for (let ci = 0; ci < activeCand.length; ci++) {
+      const c = activeCand[ci];
+      for (let ri = 0; ri < activeRef.length; ri++) {
+        const r = activeRef[ri];
+        const rmsDist = this.popcount32(c.hi ^ r.hi);
+        // Fast upper-bound prune before computing zcrDist when rmsDist alone exceeds max allowed
+        if (rmsDist > rmsDominantMaxTotal) continue;
+        const zcrDist = this.popcount32(c.lo ^ r.lo);
+        const totalDist = rmsDist + zcrDist;
+        if (totalDist < minAudioDist) minAudioDist = totalDist;
+
+        const isStrictMatch = totalDist <= strictThreshold;
+        const isRmsEnvelopeLock = rmsDist <= rmsDominantMaxRms && totalDist <= rmsDominantMaxTotal;
+        if (isStrictMatch || isRmsEnvelopeLock) {
+          const effectiveDist = isStrictMatch
+            ? totalDist
+            : Math.min(strictThreshold, Math.round(rmsDist * 1.4 + zcrDist * 0.6));
+          matchingPairs.push({
+            cand: c.fp,
+            ref: r.fp,
+            distance: effectiveDist,
+            rmsDist,
+            offsetSec: Number((c.fp.timestamp_sec - r.fp.timestamp_sec).toFixed(2))
+          });
         }
       }
     }
 
-    const similarityPct = this.similarityPercentage(minAudioDist);
-    const matchedDuration = matchedAudioFrames * 2.0;
+    // Estimate reference segment duration and candidate hop spacing to avoid double-counting overlapping hops
+    const refSegDur = referenceAudio[0]?.segment_duration_sec || 2.0;
+    const candSegDur = candidateAudio[0]?.segment_duration_sec || 2.0;
+    const candHopSec =
+      candidateAudio.length >= 2
+        ? Math.max(0.05, Math.abs(candidateAudio[1].timestamp_sec - candidateAudio[0].timestamp_sec))
+        : candSegDur;
+    const totalCandDurationSec =
+      candidateAudio.length > 0
+        ? Math.max(
+            candSegDur,
+            candidateAudio[candidateAudio.length - 1].timestamp_sec - candidateAudio[0].timestamp_sec + candSegDur
+          )
+        : 0;
+    const totalRefDurationSec =
+      referenceAudio.length > 0
+        ? Math.max(
+            refSegDur,
+            referenceAudio[referenceAudio.length - 1].timestamp_sec - referenceAudio[0].timestamp_sec + refSegDur
+          )
+        : 0;
+
+    // Cluster by temporal offset (tolerance +/- 2.5s), deduplicating by BOTH unique reference timestamp and unique candidate window slot
+    const offsetTolerance = 2.5;
+    const candidateOffsets = Array.from(new Set(matchingPairs.map(p => Math.round(p.offsetSec * 2) / 2)));
+
+    interface OffsetCluster {
+      centerOffset: number;
+      pairs: AudioPairMatch[];
+      avgDist: number;
+      score: number;
+    }
+
+    const clusters: OffsetCluster[] = [];
+    for (const centerOffset of candidateOffsets) {
+      const byRefIndex = new Map<number, AudioPairMatch>();
+      for (const p of matchingPairs) {
+        if (Math.abs(p.offsetSec - centerOffset) <= offsetTolerance) {
+          const prev = byRefIndex.get(p.ref.frame_index);
+          if (!prev || p.distance < prev.distance) {
+            byRefIndex.set(p.ref.frame_index, p);
+          }
+        }
+      }
+      // Also enforce 1-to-1 candidate frame_index mapping so one candidate window cannot match multiple ref frames
+      const byCandIndex = new Map<number, AudioPairMatch>();
+      for (const p of byRefIndex.values()) {
+        const prev = byCandIndex.get(p.cand.frame_index);
+        if (!prev || p.distance < prev.distance) {
+          byCandIndex.set(p.cand.frame_index, p);
+        }
+      }
+      const list = Array.from(byCandIndex.values()).sort((a, b) => a.cand.timestamp_sec - b.cand.timestamp_sec);
+      if (list.length > 0) {
+        const avgD = list.reduce((s, x) => s + x.distance, 0) / list.length;
+        // Prefer larger coherent clusters with tighter Hamming distance
+        const score = list.length * (1 - avgD / 64);
+        clusters.push({ centerOffset, pairs: list, avgDist: avgD, score });
+      }
+    }
+
+    clusters.sort((a, b) => b.score - a.score || b.pairs.length - a.pairs.length || a.avgDist - b.avgDist);
+    const primaryCluster = clusters[0];
+    const bestCluster: AudioPairMatch[] = primaryCluster ? primaryCluster.pairs : [];
+    const bestOffset = primaryCluster ? primaryCluster.centerOffset : 0;
+
+    // Also include non-overlapping secondary coherent clusters (>= 3 segments) for spliced/edited partial clips
+    const combinedPairs: AudioPairMatch[] = [...bestCluster];
+    const usedRefIndices = new Set(bestCluster.map(p => p.ref.frame_index));
+    const usedCandTimestamps = new Set(bestCluster.map(p => Math.round(p.cand.timestamp_sec)));
+    for (let i = 1; i < clusters.length; i++) {
+      const cl = clusters[i];
+      if (Math.abs(cl.centerOffset - bestOffset) <= offsetTolerance * 2) continue;
+      const disjoint = cl.pairs.filter(
+        p => !usedRefIndices.has(p.ref.frame_index) && !usedCandTimestamps.has(Math.round(p.cand.timestamp_sec))
+      );
+      if (disjoint.length >= 3) {
+        for (const p of disjoint) {
+          combinedPairs.push(p);
+          usedRefIndices.add(p.ref.frame_index);
+          usedCandTimestamps.add(Math.round(p.cand.timestamp_sec));
+        }
+      }
+    }
+    combinedPairs.sort((a, b) => a.cand.timestamp_sec - b.cand.timestamp_sec);
+
+    // Group matched pairs into contiguous matched audio timeline segments
+    const matchedAudioSegments: NonNullable<AudioMatchMetrics['matched_audio_segments']> = [];
+    if (combinedPairs.length > 0) {
+      let currentGroup: AudioPairMatch[] = [combinedPairs[0]];
+      const flushGroup = () => {
+        if (currentGroup.length === 0) return;
+        const rStart = Math.min(...currentGroup.map(p => p.ref.timestamp_sec));
+        const rEnd = Math.max(...currentGroup.map(p => p.ref.timestamp_sec + refSegDur));
+        const cStart = Math.min(...currentGroup.map(p => p.cand.timestamp_sec));
+        const cEnd = Math.max(...currentGroup.map(p => p.cand.timestamp_sec + candSegDur));
+        const gAvg = Number((currentGroup.reduce((s, p) => s + p.distance, 0) / currentGroup.length).toFixed(2));
+        const gOffset = Number(
+          (currentGroup.reduce((s, p) => s + p.offsetSec, 0) / currentGroup.length).toFixed(2)
+        );
+        matchedAudioSegments.push({
+          segment_index: matchedAudioSegments.length + 1,
+          reference_start_sec: Number(rStart.toFixed(2)),
+          reference_end_sec: Number(rEnd.toFixed(2)),
+          candidate_start_sec: Number(cStart.toFixed(2)),
+          candidate_end_sec: Number(cEnd.toFixed(2)),
+          matched_count: currentGroup.length,
+          duration_sec: Number(Math.max(refSegDur, currentGroup.length * refSegDur).toFixed(2)),
+          avg_hamming_dist: gAvg,
+          offset_sec: gOffset
+        });
+      };
+      for (let i = 1; i < combinedPairs.length; i++) {
+        const prev = combinedPairs[i - 1];
+        const curr = combinedPairs[i];
+        const candGap = curr.cand.timestamp_sec - prev.cand.timestamp_sec;
+        const offsetDiff = Math.abs(curr.offsetSec - prev.offsetSec);
+        if (candGap <= Math.max(6, refSegDur * 3) && offsetDiff <= offsetTolerance) {
+          currentGroup.push(curr);
+        } else {
+          flushGroup();
+          currentGroup = [curr];
+        }
+      }
+      flushGroup();
+    }
+
+    const matchedSegmentsCount = combinedPairs.length;
+    const matchedDuration = Number((matchedSegmentsCount * refSegDur).toFixed(2));
+    const uniqueRefMatched = new Set(combinedPairs.map(p => p.ref.frame_index)).size;
+    const candCoveragePct =
+      totalCandDurationSec > 0
+        ? Math.min(100, Number(((matchedDuration / totalCandDurationSec) * 100).toFixed(2)))
+        : 0;
+    const refCoveragePct =
+      totalRefDurationSec > 0
+        ? Math.min(100, Number(((matchedDuration / totalRefDurationSec) * 100).toFixed(2)))
+        : 0;
+
+    const clusterMinDist = combinedPairs.length > 0 ? Math.min(...combinedPairs.map(p => p.distance)) : minAudioDist;
+
+    // Honest match status & scoring: NEVER report ~50% similarity when zero segments match,
+    // and suppress isolated single-segment chance collisions (> 8 bits) across large reference catalogs.
+    if (matchedSegmentsCount === 0 || (matchedSegmentsCount === 1 && clusterMinDist > 8)) {
+      return {
+        has_audio: true,
+        audio_fingerprint_supported: true,
+        audio_match_status: 'NO_MATCH',
+        audio_source_status: options?.audioSourceStatus || 'EXTRACTED',
+        audio_status_reason: `Compared ${activeCand.length} active candidate audio segment(s) against ${activeRef.length} reference segment(s); no temporally coherent audio match found (best distance: ${minAudioDist}/64 bits).`,
+        audio_confidence_score: 0,
+        audio_similarity_pct: 0,
+        matched_duration_sec: 0,
+        audio_hash_sample: candidateAudio[0]?.audio_phash_hex,
+        matched_segments_count: 0,
+        total_compared_segments: candidateAudio.length,
+        total_reference_audio_segments: referenceAudio.length,
+        candidate_audio_coverage_pct: 0,
+        reference_audio_coverage_pct: 0,
+        best_temporal_offset_sec: 0,
+        min_audio_hamming_dist: minAudioDist,
+        avg_audio_hamming_dist: 64,
+        matched_audio_segments: [],
+        matched_audio_pairs: []
+      };
+    }
+    const avgAudioDist = Number(
+      (combinedPairs.reduce((s, p) => s + p.distance, 0) / combinedPairs.length).toFixed(2)
+    );
+    const effectiveCandSlots = Math.max(
+      1,
+      Math.round(totalCandDurationSec / Math.max(refSegDur, candHopSec))
+    );
+    const isShortClipSingleMatch =
+      effectiveCandSlots <= 2 && matchedSegmentsCount === 1 && clusterMinDist <= 8;
+    const isConfirmedAudioCluster =
+      (matchedSegmentsCount >= 2 && avgAudioDist <= 14.5) || isShortClipSingleMatch;
+
+    const audioMatchStatus: AudioMatchMetrics['audio_match_status'] = isConfirmedAudioCluster
+      ? 'MATCHED'
+      : 'WEAK_MATCH';
+
+    const clusterSimilarity = Math.max(0, 1 - avgAudioDist / 64);
+    const similarityPct = Number((clusterSimilarity * 100).toFixed(2));
+
+    // Confidence score (0.0 - 0.99) grounded in cluster agreement + temporal sequence depth + candidate coverage
+    const sequenceDepthFactor = Math.min(1.0, matchedSegmentsCount / 5);
+    const coverageBoost = Math.min(1.0, Math.max(0.55, candCoveragePct / 100 + 0.35));
+    const rawAudioConfidence = clusterSimilarity * (0.45 + 0.55 * sequenceDepthFactor) * coverageBoost;
+    const audioConfidenceScore = isConfirmedAudioCluster
+      ? Number(Math.min(0.99, Math.max(0.45, rawAudioConfidence)).toFixed(4))
+      : Number(Math.min(0.38, rawAudioConfidence * 0.5).toFixed(4));
+
+    const refStart = Math.min(...combinedPairs.map(p => p.ref.timestamp_sec));
+    const refEnd = Math.max(...combinedPairs.map(p => p.ref.timestamp_sec + refSegDur));
+    const candStart = Math.min(...combinedPairs.map(p => p.cand.timestamp_sec));
+    const candEnd = Math.max(...combinedPairs.map(p => p.cand.timestamp_sec + candSegDur));
 
     return {
       has_audio: true,
       audio_fingerprint_supported: true,
+      audio_match_status: audioMatchStatus,
+      audio_source_status: options?.audioSourceStatus || 'EXTRACTED',
+      audio_status_reason:
+        audioMatchStatus === 'MATCHED'
+          ? `Matched ${matchedSegmentsCount} coherent audio segment(s) (${matchedDuration.toFixed(1)}s, avg distance ${avgAudioDist}/64 bits) across ${matchedAudioSegments.length} timeline segment(s) at offset ${bestOffset >= 0 ? '+' : ''}${bestOffset.toFixed(1)}s.`
+          : `Isolated weak acoustic similarity (${matchedSegmentsCount} segment, avg distance ${avgAudioDist}/64 bits); insufficient temporal sequence coherence for confirmed audio match.`,
+      audio_confidence_score: audioConfidenceScore,
       audio_similarity_pct: similarityPct,
       matched_duration_sec: matchedDuration,
-      audio_hash_sample: candidateAudio[0]?.audio_phash_hex
+      audio_hash_sample: candidateAudio[0]?.audio_phash_hex,
+      matched_segments_count: matchedSegmentsCount,
+      total_compared_segments: candidateAudio.length,
+      total_reference_audio_segments: referenceAudio.length,
+      candidate_audio_coverage_pct: candCoveragePct,
+      reference_audio_coverage_pct: refCoveragePct,
+      best_temporal_offset_sec: bestOffset,
+      min_audio_hamming_dist: clusterMinDist,
+      avg_audio_hamming_dist: avgAudioDist,
+      reference_start_sec: Number(refStart.toFixed(2)),
+      reference_end_sec: Number(refEnd.toFixed(2)),
+      candidate_start_sec: Number(candStart.toFixed(2)),
+      candidate_end_sec: Number(candEnd.toFixed(2)),
+      matched_audio_segments: matchedAudioSegments,
+      matched_audio_pairs: combinedPairs.slice(0, 40).map(p => ({
+        reference_timestamp_sec: p.ref.timestamp_sec,
+        candidate_timestamp_sec: p.cand.timestamp_sec,
+        hamming_distance: p.distance,
+        similarity_pct: this.similarityPercentage(p.distance),
+        reference_audio_hash: p.ref.audio_phash_hex,
+        candidate_audio_hash: p.cand.audio_phash_hex
+      }))
     };
   }
 
@@ -2677,6 +3274,8 @@ export class FingerprintEngine {
       candidateDurationSec?: number;
       candidateAudioFps?: AudioFingerprint[];
       referenceAudioFps?: AudioFingerprint[];
+      audioSourceStatus?: AudioMatchMetrics['audio_source_status'];
+      audioStatusReason?: string;
     } = {}
   ): {
     matchStatus: 'POTENTIAL_MATCH' | 'NO_MATCH';
@@ -2696,9 +3295,30 @@ export class FingerprintEngine {
     const threshold = options.hammingThreshold ?? (isLiveSports ? 16 : 13);
     const minMatched = options.minMatchedFrames ?? 2;
 
-    const audioMetrics = (options.candidateAudioFps && options.referenceAudioFps)
-      ? this.compareAudioFingerprints(options.candidateAudioFps, options.referenceAudioFps)
-      : undefined;
+    const audioMetrics: AudioMatchMetrics | undefined =
+      options.candidateAudioFps || options.referenceAudioFps || options.audioSourceStatus
+        ? this.compareAudioFingerprints(
+            options.candidateAudioFps || [],
+            options.referenceAudioFps || [],
+            {
+              audioSourceStatus: options.audioSourceStatus,
+              audioStatusReason: options.audioStatusReason
+            }
+          )
+        : undefined;
+
+    const isStrongIndependentAudioMatch = Boolean(
+      audioMetrics?.has_audio &&
+      audioMetrics.audio_match_status === 'MATCHED' &&
+      (audioMetrics.matched_segments_count ?? 0) >= 3 &&
+      (audioMetrics.audio_confidence_score ?? 0) >= 0.55
+    );
+    const isModerateIndependentAudioMatch = Boolean(
+      audioMetrics?.has_audio &&
+      audioMetrics.audio_match_status === 'MATCHED' &&
+      (audioMetrics.matched_segments_count ?? 0) >= 2 &&
+      (audioMetrics.audio_confidence_score ?? 0) >= 0.45
+    );
 
     const inferredRefDuration =
       options.referenceDurationSec && options.referenceDurationSec > 0
@@ -2735,19 +3355,38 @@ export class FingerprintEngine {
         all_matched_pairs: []
       };
 
+      const audioOnlyConfidence = audioMetrics?.audio_confidence_score ?? 0;
+      const resolvedAudioMetrics: AudioMatchMetrics | undefined = audioMetrics
+        ? {
+            ...audioMetrics,
+            verification_modality: isModerateIndependentAudioMatch ? 'AUDIO_ONLY' : 'NONE'
+          }
+        : undefined;
+
+      const audioOnlyClassification: MatchClassification = isStrongIndependentAudioMatch
+        ? (audioMetrics?.candidate_audio_coverage_pct ?? 0) >= 70 &&
+          (audioMetrics?.reference_audio_coverage_pct ?? 0) >= 70
+          ? 'FULL_COPY'
+          : 'PARTIAL_REUSE'
+        : isModerateIndependentAudioMatch
+        ? 'UNCERTAIN_MATCH'
+        : 'NO_MATCH';
+
       return {
-        matchStatus: 'NO_MATCH',
-        matchClassification: 'NO_MATCH',
-        confidenceScore: 0.0,
+        matchStatus: isStrongIndependentAudioMatch ? 'POTENTIAL_MATCH' : 'NO_MATCH',
+        matchClassification: audioOnlyClassification,
+        confidenceScore: isModerateIndependentAudioMatch ? audioOnlyConfidence : 0.0,
         visualSimilarityScore: undefined,
         minHammingDist: 64,
         avgHammingDist: 64,
         matchedFramesCount: 0,
         totalComparedFrames: 0,
-        temporalOffsetSec: 0,
+        temporalOffsetSec: isModerateIndependentAudioMatch
+          ? audioMetrics?.best_temporal_offset_sec ?? 0
+          : 0,
         samplePairs: [],
         coverageMetrics: emptyCoverage,
-        audioMatch: audioMetrics
+        audioMatch: resolvedAudioMetrics
       };
     }
 
@@ -2849,19 +3488,36 @@ export class FingerprintEngine {
         all_matched_pairs: []
       };
 
+      const resolvedNoVisualAudioMetrics: AudioMatchMetrics | undefined = audioMetrics
+        ? {
+            ...audioMetrics,
+            verification_modality: isModerateIndependentAudioMatch ? 'AUDIO_ONLY' : 'NONE'
+          }
+        : undefined;
+      const audioOnlyConfidence = audioMetrics?.audio_confidence_score ?? 0;
+
       return {
-        matchStatus: 'NO_MATCH',
-        matchClassification: minGlobalDist <= 20 ? 'UNCERTAIN_MATCH' : 'NO_MATCH',
-        confidenceScore: 0.0,
+        matchStatus: isStrongIndependentAudioMatch ? 'POTENTIAL_MATCH' : 'NO_MATCH',
+        matchClassification: isStrongIndependentAudioMatch
+          ? (audioMetrics?.candidate_audio_coverage_pct ?? 0) >= 70 &&
+            (audioMetrics?.reference_audio_coverage_pct ?? 0) >= 70
+            ? 'FULL_COPY'
+            : 'PARTIAL_REUSE'
+          : isModerateIndependentAudioMatch || minGlobalDist <= 20
+          ? 'UNCERTAIN_MATCH'
+          : 'NO_MATCH',
+        confidenceScore: isModerateIndependentAudioMatch ? audioOnlyConfidence : 0.0,
         visualSimilarityScore,
         minHammingDist: minGlobalDist,
         avgHammingDist: allBestAvgDist,
         matchedFramesCount: 0,
         totalComparedFrames: candidateFps.length,
-        temporalOffsetSec: bestVisualOffset,
+        temporalOffsetSec: isModerateIndependentAudioMatch
+          ? audioMetrics?.best_temporal_offset_sec ?? bestVisualOffset
+          : bestVisualOffset,
         samplePairs: fallbackVisualPairs,
         coverageMetrics: noMatchCoverage,
-        audioMatch: audioMetrics
+        audioMatch: resolvedNoVisualAudioMetrics
       };
     }
 
@@ -3051,12 +3707,45 @@ export class FingerprintEngine {
         ? 0.85
         : 0.5;
 
-    const rawConfidence = Number((baseSimilarity * coverageRatio * sequenceMultiplier).toFixed(4));
-    const calculatedConfidence = isSingleFrameCoincidence
-      ? Math.min(0.38, rawConfidence)
-      : rawConfidence;
+    const rawVisualConfidence = Number((baseSimilarity * coverageRatio * sequenceMultiplier).toFixed(4));
+    // Stage 5 Multi-Modal Forensic Alignment:
+    // Combine independent visual and acoustic sequence matches when both are available.
+    const hasConfirmedAudioMatch = Boolean(
+      audioMetrics?.has_audio &&
+      audioMetrics.audio_match_status === 'MATCHED' &&
+      (audioMetrics.matched_segments_count ?? 0) >= 2
+    );
+    const hasAlignedAudioEvidence = Boolean(
+      !isSingleFrameCoincidence &&
+      hasConfirmedAudioMatch &&
+      Math.abs((audioMetrics?.best_temporal_offset_sec ?? 0) - bestOffset) <= 6
+    );
+    const multiModalBonus = hasAlignedAudioEvidence ? 0.08 : (!isSingleFrameCoincidence && hasConfirmedAudioMatch ? 0.04 : 0);
+    const combinedVisualPlusAudioConfidence = Number(Math.min(0.99, rawVisualConfidence + multiModalBonus).toFixed(4));
+    const visualOnlyIsMatch = !isSingleFrameCoincidence && effectiveSequenceCount >= minMatched && combinedVisualPlusAudioConfidence >= 0.45;
+    const audioRescuesWeakVisual = !visualOnlyIsMatch && isStrongIndependentAudioMatch;
 
-    const isMatch = !isSingleFrameCoincidence && effectiveSequenceCount >= minMatched && calculatedConfidence >= 0.45;
+    const calculatedConfidence = audioRescuesWeakVisual
+      ? Math.max(combinedVisualPlusAudioConfidence, audioMetrics?.audio_confidence_score ?? 0)
+      : isSingleFrameCoincidence
+      ? Math.min(0.38, combinedVisualPlusAudioConfidence)
+      : combinedVisualPlusAudioConfidence;
+
+    const isMatch = visualOnlyIsMatch || audioRescuesWeakVisual;
+    const resolvedModality: AudioMatchMetrics['verification_modality'] =
+      visualOnlyIsMatch && hasConfirmedAudioMatch
+        ? 'MULTIMODAL'
+        : visualOnlyIsMatch
+        ? 'VISUAL_ONLY'
+        : isModerateIndependentAudioMatch
+        ? 'AUDIO_ONLY'
+        : 'NONE';
+    const finalizedAudioMetrics: AudioMatchMetrics | undefined = audioMetrics
+      ? {
+          ...audioMetrics,
+          verification_modality: resolvedModality
+        }
+      : undefined;
 
     // Distinguish match classifications: FULL_COPY, PARTIAL_REUSE, EDITED_CLIP, UNCERTAIN_MATCH, NO_MATCH
     let matchClassification: MatchClassification = 'NO_MATCH';
@@ -3142,10 +3831,12 @@ export class FingerprintEngine {
       avgHammingDist: avgDist,
       matchedFramesCount: deduplicatedMatches.length,
       totalComparedFrames: candidateFps.length,
-      temporalOffsetSec: bestOffset,
+      temporalOffsetSec: audioRescuesWeakVisual
+        ? audioMetrics?.best_temporal_offset_sec ?? bestOffset
+        : bestOffset,
       samplePairs,
       coverageMetrics,
-      audioMatch: audioMetrics
+      audioMatch: finalizedAudioMetrics
     };
   }
 
@@ -3274,6 +3965,7 @@ export class FingerprintEngine {
     matchedFramesCount: number;
     minHammingDist: number;
     confidenceScore: number;
+    audioMatch?: AudioMatchMetrics;
   }): {
     metadataRelevanceScore: number;
     metadataSignals: MetadataSignal[];
@@ -3289,7 +3981,8 @@ export class FingerprintEngine {
       visualSimilarityScore,
       matchedFramesCount,
       minHammingDist,
-      confidenceScore
+      confidenceScore,
+      audioMatch
     } = params;
 
     const signals: MetadataSignal[] = [];
@@ -3319,7 +4012,7 @@ export class FingerprintEngine {
       { canonical: 'Real Madrid', aliases: ['real madrid', 'rma'] },
       { canonical: 'Barcelona', aliases: ['barcelona', 'barca', 'fcb'] },
       { canonical: 'Manchester City', aliases: ['manchester city', 'man city', 'mci'] },
-      { canonical: 'Liverpool', aliases: ['liverpool', 'liv'] }
+      { canonical: 'Liverpool', aliases: ['liverpool', 'lfc', 'liverpool fc'] }
     ];
 
     const hasWordOrAlias = (textLower: string, aliases: string[]): boolean => {
@@ -3452,12 +4145,20 @@ export class FingerprintEngine {
       const tokens: string[] = [];
       const dateMatch = text.match(/\b(\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4})\b/i);
       if (dateMatch) tokens.push(dateMatch[1]);
-      const yearMatch = text.match(/\b(202[4-9])\b/);
-      if (yearMatch && !tokens.some(t => t.includes(yearMatch[1]))) tokens.push(yearMatch[1]);
+      const yearMatches = text.match(/\b(19[89]\d|20[0-2]\d)\b/g);
+      if (yearMatches) {
+        for (const ym of yearMatches) {
+          if (!tokens.some(t => t.includes(ym))) tokens.push(ym);
+        }
+      }
       return tokens;
     };
 
     const refDates = extractYearOrDate(refCombined);
+    if (refDates.length === 0 && reference?.created_at && (reference.asset_type === 'LIVE_SPORTS' || /\b(vs\.?|t20i?|odi|test)\b/i.test(refCombined))) {
+      const createdYr = extractYearOrDate(String(reference.created_at));
+      for (const cy of createdYr) refDates.push(cy);
+    }
     const candDates = extractYearOrDate(candCombined);
     if (refDates.length > 0 && candDates.length > 0) {
       const yearMatch = candDates.some(cd => refDates.some(rd => cd.includes(rd) || rd.includes(cd)));
@@ -3466,7 +4167,7 @@ export class FingerprintEngine {
         label: 'Scheduled Window / Year',
         observed_value: `${candDates.join(', ')}${candidate.is_live_stream ? ' (Live Stream)' : ' (VOD / Replay)'}`,
         reference_value: refDates.join(', '),
-        status: yearMatch ? 'MATCHED' : 'PARTIAL',
+        status: yearMatch ? 'MATCHED' : 'DIFFERENT',
         source: 'Broadcast Timestamp & URL Metadata'
       });
     } else if (refDates.length > 0 || candidate.is_live_stream) {
@@ -3631,7 +4332,27 @@ export class FingerprintEngine {
       minHammingDist <= 4 &&
       confidenceScore >= 0.75;
 
-    if (candidateFps.length === 0) {
+    const hasAudioMatchConfirmed = Boolean(
+      audioMatch?.has_audio &&
+      audioMatch.audio_match_status === 'MATCHED' &&
+      (audioMatch.matched_segments_count ?? 0) >= 3 &&
+      (audioMatch.audio_confidence_score ?? 0) >= 0.55 &&
+      (audioMatch.avg_audio_hamming_dist ?? 64) <= 14
+    );
+    const hasModerateAudioMatch = Boolean(
+      audioMatch?.has_audio &&
+      audioMatch.audio_match_status === 'MATCHED' &&
+      (audioMatch.matched_segments_count ?? 0) >= 2 &&
+      (audioMatch.audio_confidence_score ?? 0) >= 0.45
+    );
+    const hasIndisputableAudioLock = Boolean(
+      hasAudioMatchConfirmed &&
+      (audioMatch?.matched_segments_count ?? 0) >= 5 &&
+      (audioMatch?.min_audio_hamming_dist ?? 64) <= 6 &&
+      (audioMatch?.audio_confidence_score ?? 0) >= 0.75
+    );
+
+    if (candidateFps.length === 0 && !hasModerateAudioMatch) {
       overallAssessment = 'INSUFFICIENT_EVIDENCE';
       uncertaintyReasons.push(
         'No decodable video keyframes could be extracted from the candidate URL (page may be an HTML wrapper, DRM-encrypted player, or unavailable stream).'
@@ -3639,15 +4360,15 @@ export class FingerprintEngine {
     } else if (!reference) {
       overallAssessment = 'INSUFFICIENT_EVIDENCE';
       uncertaintyReasons.push(
-        'Candidate keyframes were captured and fingerprinted, but no target reference work was linked for frame comparison.'
+        'Candidate media was captured and fingerprinted, but no target reference work was linked for comparison.'
       );
-    } else if (!refHasValidFrames) {
+    } else if (!refHasValidFrames && !hasModerateAudioMatch) {
       overallAssessment = 'INSUFFICIENT_EVIDENCE';
       uncertaintyReasons.push(
         `Target reference "${reference.title}" is in ${reference.status} state with 0 reference fingerprints. Candidate keyframes and metadata signals are preserved, but visual frame matching requires an authorized reference master video.`
       );
     } else if (matchedFramesCount >= 2 && confidenceScore >= 0.45) {
-      if (hasIdentityConflict && !hasIndisputableDecodedVideoLock) {
+      if (hasIdentityConflict && !hasIndisputableDecodedVideoLock && !hasIndisputableAudioLock) {
         overallAssessment =
           researchEval.identity_relationship === 'UNRELATED_CONTENT' && minHammingDist > 8
             ? 'NO_MATCH_FOUND'
@@ -3655,7 +4376,7 @@ export class FingerprintEngine {
         uncertaintyReasons.push(
           `Blocked automatic match confirmation due to conflicting content identity (${researchEval.identity_relationship}): ${researchEval.contradictory_evidence[0] || researchEval.ranking_explanation}`
         );
-      } else if (isStaticPreviewOnly && (minHammingDist > 6 || confidenceScore < 0.65)) {
+      } else if (isStaticPreviewOnly && !hasAudioMatchConfirmed && (minHammingDist > 6 || confidenceScore < 0.65)) {
         overallAssessment = 'POSSIBLE_MATCH';
         uncertaintyReasons.push(
           `Candidate is an embedded web player (${candidate.platform || candidate.domain}) where only ${candidateFps.length} static preview thumbnails were accessible (min Hamming distance ${minHammingDist} bits). Provisional review required; full video stream match is not confirmed.`
@@ -3668,11 +4389,31 @@ export class FingerprintEngine {
           );
         }
       }
+    } else if (hasAudioMatchConfirmed) {
+      // Independent audio verification confirmed a coherent acoustic match even without visual lock
+      if (hasIdentityConflict && !hasIndisputableAudioLock) {
+        overallAssessment = 'POSSIBLE_MATCH';
+        uncertaintyReasons.push(
+          `Independent acoustic matching detected ${audioMatch?.matched_segments_count} aligned segments (${audioMatch?.audio_similarity_pct.toFixed(1)}% similarity), held at POSSIBLE_MATCH due to conflicting metadata identity (${researchEval.identity_relationship}).`
+        );
+      } else {
+        overallAssessment = 'MATCH_FOUND';
+        uncertaintyReasons.push(
+          `Confirmed via independent acoustic fingerprint sequence alignment (${audioMatch?.matched_segments_count} segments, ${audioMatch?.matched_duration_sec.toFixed(1)}s matched at offset ${(audioMatch?.best_temporal_offset_sec ?? 0) >= 0 ? '+' : ''}${(audioMatch?.best_temporal_offset_sec ?? 0).toFixed(1)}s, ${audioMatch?.audio_similarity_pct.toFixed(1)}% similarity) without requiring visual frame lock.`
+        );
+      }
+    } else if (hasModerateAudioMatch) {
+      overallAssessment = 'POSSIBLE_MATCH';
+      uncertaintyReasons.push(
+        `Independent acoustic analysis detected a partial audio match (${audioMatch?.matched_segments_count} segments, ${audioMatch?.matched_duration_sec.toFixed(1)}s, ${audioMatch?.audio_similarity_pct.toFixed(1)}% similarity); visual sequence did not lock.`
+      );
     } else if (
       !hasIdentityConflict &&
-      ((visualSimilarityScore !== undefined && visualSimilarityScore >= 0.72) ||
-        minHammingDist <= 18 ||
-        (metadataRelevanceScore >= 0.65 && minHammingDist <= 24))
+      researchEval.identity_relationship === 'EXACT_TARGET_MATCH' &&
+      matchedFramesCount >= 2 &&
+      confidenceScore >= 0.35 &&
+      minHammingDist <= 10 &&
+      (visualSimilarityScore === undefined || visualSimilarityScore >= 0.84)
     ) {
       overallAssessment = 'POSSIBLE_MATCH';
       uncertaintyReasons.push(

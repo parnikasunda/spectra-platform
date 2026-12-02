@@ -623,6 +623,161 @@ export const EvidenceVaultView: React.FC<EvidenceVaultViewProps> = ({
                     </div>
                   </div>
                 )}
+
+                {/* Stage 4 & 5: Multi-Modal Acoustic & Temporal Sequence Evidence */}
+                {activeEvidence.audio_match && (() => {
+                  const am = activeEvidence.audio_match;
+                  const status =
+                    am.audio_match_status ||
+                    (!am.has_audio
+                      ? 'UNAVAILABLE'
+                      : (am.matched_segments_count ?? 0) >= 2
+                      ? 'MATCHED'
+                      : (am.matched_segments_count ?? 0) === 1
+                      ? 'WEAK_MATCH'
+                      : 'NO_MATCH');
+                  const modality = am.verification_modality;
+                  const badgeClass =
+                    status === 'MATCHED'
+                      ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/40'
+                      : status === 'WEAK_MATCH'
+                      ? 'bg-amber-950/80 text-amber-300 border-amber-500/40'
+                      : 'bg-slate-900 text-slate-400 border-slate-800';
+                  const badgeLabel =
+                    status === 'MATCHED'
+                      ? `Audio Match • ${am.audio_similarity_pct.toFixed(1)}% Similarity`
+                      : status === 'WEAK_MATCH'
+                      ? `Weak Audio Signal • ${am.audio_similarity_pct.toFixed(1)}%`
+                      : status === 'NO_MATCH'
+                      ? 'No Acoustic Match (0.0%)'
+                      : 'Audio Verification Unavailable';
+                  return (
+                    <div className="p-3 bg-slate-950 rounded border border-slate-800 space-y-2.5 text-xs font-mono">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[11px] font-semibold uppercase text-cyan-300">
+                            Acoustic Fingerprint &amp; Sequence Alignment
+                          </span>
+                          {modality && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-cyan-950/70 text-cyan-300 border border-cyan-700/60">
+                              Modality: {modality.replace('_', ' ')}
+                            </span>
+                          )}
+                        </div>
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${badgeClass}`}>
+                          {badgeLabel}
+                        </span>
+                      </div>
+
+                      {am.audio_status_reason && (
+                        <div
+                          className={`px-2.5 py-1.5 rounded border text-[11px] font-sans ${
+                            status === 'MATCHED'
+                              ? 'bg-emerald-950/25 border-emerald-800/50 text-emerald-200'
+                              : status === 'UNAVAILABLE'
+                              ? 'bg-slate-900/80 border-slate-800 text-slate-300'
+                              : 'bg-slate-900/60 border-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {am.audio_status_reason}
+                        </div>
+                      )}
+
+                      {am.has_audio && (
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-0.5 text-[11px]">
+                          <div className="p-2 bg-slate-900/70 rounded border border-slate-800/80">
+                            <span className="text-[9px] text-slate-400 block">MATCHED AUDIO SEGMENTS</span>
+                            <span className={status === 'MATCHED' ? 'text-emerald-300 font-bold' : 'text-slate-300 font-bold'}>
+                              {am.matched_segments_count ?? 0} / {am.total_compared_segments ?? 0}
+                            </span>
+                            <span className="text-[9px] text-slate-500 block">
+                              {am.matched_duration_sec.toFixed(1)}s aligned • {((am.audio_confidence_score ?? 0) * 100).toFixed(0)}% conf
+                            </span>
+                          </div>
+                          <div className="p-2 bg-slate-900/70 rounded border border-slate-800/80">
+                            <span className="text-[9px] text-slate-400 block">AUDIO TEMPORAL OFFSET</span>
+                            <span className="text-cyan-300 font-bold">
+                              {(am.matched_segments_count ?? 0) > 0
+                                ? (am.best_temporal_offset_sec ?? 0) >= 0
+                                  ? `+${(am.best_temporal_offset_sec ?? 0).toFixed(1)}s`
+                                  : `${(am.best_temporal_offset_sec ?? 0).toFixed(1)}s`
+                                : '—'}
+                            </span>
+                            <span className="text-[9px] text-slate-500 block">
+                              Min dist: {am.min_audio_hamming_dist ?? '—'} bits
+                            </span>
+                          </div>
+                          <div className="p-2 bg-slate-900/70 rounded border border-slate-800/80">
+                            <span className="text-[9px] text-slate-400 block">REF AUDIO WINDOW</span>
+                            <span className="text-slate-200 font-bold">
+                              {am.reference_start_sec !== undefined
+                                ? `${am.reference_start_sec.toFixed(1)}s – ${(am.reference_end_sec ?? 0).toFixed(1)}s`
+                                : '—'}
+                            </span>
+                            {am.reference_audio_coverage_pct !== undefined && (
+                              <span className="text-[9px] text-slate-500 block">
+                                Ref coverage: {am.reference_audio_coverage_pct.toFixed(1)}%
+                              </span>
+                            )}
+                          </div>
+                          <div className="p-2 bg-slate-900/70 rounded border border-slate-800/80">
+                            <span className="text-[9px] text-slate-400 block">CAND AUDIO WINDOW</span>
+                            <span className="text-slate-200 font-bold">
+                              {am.candidate_start_sec !== undefined
+                                ? `${am.candidate_start_sec.toFixed(1)}s – ${(am.candidate_end_sec ?? 0).toFixed(1)}s`
+                                : '—'}
+                            </span>
+                            {am.candidate_audio_coverage_pct !== undefined && (
+                              <span className="text-[9px] text-slate-500 block">
+                                Cand coverage: {am.candidate_audio_coverage_pct.toFixed(1)}%
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {am.matched_audio_segments && am.matched_audio_segments.length > 0 && (
+                        <div className="pt-1 overflow-x-auto">
+                          <table className="w-full text-left text-[10px] border border-slate-800/80 rounded">
+                            <thead className="bg-slate-900/90 text-slate-400 uppercase">
+                              <tr>
+                                <th className="py-1 px-2">Ref Audio Window</th>
+                                <th className="py-1 px-2">Cand Audio Window</th>
+                                <th className="py-1 px-2">Offset</th>
+                                <th className="py-1 px-2">Segments</th>
+                                <th className="py-1 px-2">Avg Sim / Min Dist</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/60">
+                              {am.matched_audio_segments.map((seg, idx) => (
+                                <tr key={idx} className="text-slate-300">
+                                  <td className="py-1 px-2 text-emerald-300">
+                                    {seg.reference_start_sec.toFixed(1)}s – {seg.reference_end_sec.toFixed(1)}s
+                                  </td>
+                                  <td className="py-1 px-2 text-cyan-300">
+                                    {seg.candidate_start_sec.toFixed(1)}s – {seg.candidate_end_sec.toFixed(1)}s
+                                  </td>
+                                  <td className="py-1 px-2">
+                                    {seg.offset_sec >= 0 ? `+${seg.offset_sec.toFixed(1)}s` : `${seg.offset_sec.toFixed(1)}s`}
+                                  </td>
+                                  <td className="py-1 px-2">
+                                    {seg.matched_count} ({seg.duration_sec.toFixed(1)}s)
+                                  </td>
+                                  <td className="py-1 px-2">
+                                    <strong className="text-emerald-300">
+                                      {Math.max(0, (1 - seg.avg_hamming_dist / 64) * 100).toFixed(1)}%
+                                    </strong>{' '}
+                                    ({seg.avg_hamming_dist.toFixed(1)}b avg)
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Section 1: Genuine Extracted Candidate Frames & Provenance Strip (Always Shown Regardless of Match Status) */}

@@ -23,7 +23,8 @@ import {
   CheckCircle2,
   Clock,
   Search,
-  Globe
+  Globe,
+  Volume2
 } from 'lucide-react';
 import {
   ReferenceItem,
@@ -46,6 +47,8 @@ import {
   transitionReferenceStatus,
   extractReferenceFrames,
   repairReferenceFrames,
+  fetchReferenceAudioFingerprints,
+  extractReferenceAudioFingerprints,
   UploadConfig,
   UploadProgress,
   ProviderIntegrationConfig
@@ -164,6 +167,10 @@ function renderAcquisitionWorkflowBanner(workflow?: AcquisitionWorkflowReport | 
 
 interface ReferenceLibraryViewProps {
   references: ReferenceItem[];
+  referencesError?: string | null;
+  referencesLoaded?: boolean;
+  isLoadingReferences?: boolean;
+  onRetryLoad?: () => void;
   onRefresh: () => void;
   onDelete: (id: string) => void;
   onRegisterUpload?: (formData: FormData, onProgress?: (p: UploadProgress) => void) => Promise<ReferenceItem | any>;
@@ -206,6 +213,10 @@ function isWatchPagePlayerUrl(url: string): boolean {
 
 export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
   references,
+  referencesError = null,
+  referencesLoaded = true,
+  isLoadingReferences = false,
+  onRetryLoad,
   onRefresh,
   onDelete,
   onRegisterUrl,
@@ -237,6 +248,8 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
   // Register / Attach Master Modal Form state
   const [mode, setMode] = useState<'upload' | 'ott' | 'url'>('upload');
   const [replaceReferenceId, setReplaceReferenceId] = useState<string | undefined>(undefined);
+  const [preserveReferenceId, setPreserveReferenceId] = useState<string>('');
+  const [showPreserveIdPanel, setShowPreserveIdPanel] = useState(false);
   const [title, setTitle] = useState('');
   const [rightsHolder, setRightsHolder] = useState('');
   const [assetType, setAssetType] = useState('VOD_FEATURE');
@@ -264,6 +277,8 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
   const [inspectorCustomInterval, setInspectorCustomInterval] = useState('3');
   const [isExtractingFrames, setIsExtractingFrames] = useState(false);
   const [isRepairingFrames, setIsRepairingFrames] = useState(false);
+  const [isExtractingAudio, setIsExtractingAudio] = useState(false);
+  const [audioExtractionFeedback, setAudioExtractionFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [fallbackTriedThumbnails, setFallbackTriedThumbnails] = useState<Record<string, boolean>>({});
   const [extractionFeedback, setExtractionFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [framePage, setFramePage] = useState(1);
@@ -284,12 +299,50 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
     }).catch(() => {});
   }, []);
 
+  // Poll live audio extraction progress while the inspected reference is actively extracting audio
+  useEffect(() => {
+    if (!selectedRef || selectedRef.audio_extraction_status !== 'EXTRACTING') return;
+    let cancelled = false;
+    const refId = selectedRef.id;
+    const timer = window.setInterval(async () => {
+      try {
+        const audioData = await fetchReferenceAudioFingerprints(refId, { summaryOnly: true });
+        if (cancelled) return;
+        setSelectedRef(prev =>
+          prev && prev.id === refId
+            ? {
+                ...prev,
+                audio_fingerprint_count: audioData.count,
+                expected_audio_segments: audioData.expected_audio_segments ?? prev.expected_audio_segments,
+                audio_extracted_duration_sec:
+                  audioData.audio_extracted_duration_sec ?? prev.audio_extracted_duration_sec,
+                audio_extraction_status:
+                  audioData.audio_extraction_status ?? prev.audio_extraction_status,
+                audio_extraction_progress_pct:
+                  audioData.audio_extraction_progress_pct ?? prev.audio_extraction_progress_pct,
+                audio_codec: audioData.audio_codec ?? prev.audio_codec,
+                audio_extraction_error: audioData.audio_extraction_error
+              }
+            : prev
+        );
+        if (audioData.audio_extraction_status && audioData.audio_extraction_status !== 'EXTRACTING') {
+          onRefresh();
+        }
+      } catch {}
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [selectedRef?.id, selectedRef?.audio_extraction_status, onRefresh]);
+
   const handleOpenDetails = async (ref: ReferenceItem) => {
     setIsLoadingDetails(true);
     setSelectedRef(ref);
     setFramePage(1);
     setTimestampSearchSec('');
     setExtractionFeedback(null);
+    setAudioExtractionFeedback(null);
     if ((ref as any)?.workflow) {
       setInspectorWorkflow((ref as any).workflow);
     } else {
@@ -315,6 +368,51 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
       console.error('Failed to load reference details:', err);
     } finally {
       setIsLoadingDetails(false);
+    }
+  };
+
+  const handleExtractReferenceAudio = async (ref: ReferenceItem) => {
+    setIsExtractingAudio(true);
+    setAudioExtractionFeedback(null);
+    try {
+      const runBg = (ref.duration_sec || 0) > 360;
+      const result = await extractReferenceAudioFingerprints(ref.id, {
+        interval_sec: 2,
+        force_replace: false,
+        background: runBg
+      });
+      setSelectedRef(prev =>
+        prev && prev.id === ref.id
+          ? {
+              ...prev,
+              audio_fingerprint_count: result.extracted_segments_count,
+              expected_audio_segments: result.expected_audio_segments ?? prev.expected_audio_segments,
+              audio_extracted_duration_sec:
+                result.audio_extracted_duration_sec ?? prev.audio_extracted_duration_sec,
+              audio_extraction_status:
+                result.audio_extraction_status ?? (result.background ? 'EXTRACTING' : 'COMPLETE'),
+              audio_extraction_progress_pct:
+                result.audio_extraction_progress_pct ?? prev.audio_extraction_progress_pct,
+              audio_codec: result.audio_codec ?? prev.audio_codec,
+              audio_extraction_error: undefined
+            }
+          : prev
+      );
+      onRefresh();
+      setAudioExtractionFeedback({
+        type: 'success',
+        message:
+          result.audio_extraction_status === 'EXTRACTING'
+            ? `Full-duration audio extraction streaming in background from ${(result.resumed_from_sec ?? 0).toFixed(0)}s (${result.extracted_segments_count}/${result.expected_audio_segments ?? '?'} segments indexed so far).`
+            : `Audio fingerprinting complete: ${result.extracted_segments_count}/${result.expected_audio_segments ?? result.extracted_segments_count} segments indexed (${result.audio_codec || 'pcm'}).`
+      });
+    } catch (err: any) {
+      setAudioExtractionFeedback({
+        type: 'error',
+        message: err?.message || 'Failed to extract audio fingerprints for reference.'
+      });
+    } finally {
+      setIsExtractingAudio(false);
     }
   };
 
@@ -424,6 +522,8 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
 
   const handleOpenNewRegister = () => {
     setReplaceReferenceId(undefined);
+    setPreserveReferenceId('');
+    setShowPreserveIdPanel(false);
     setMode('upload');
     setTitle('');
     setRightsHolder('');
@@ -592,7 +692,8 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
               sourceUrl: sourceUrl.trim() || undefined,
               sampleInterval,
               auditNotes: auditNotes.trim() || undefined,
-              replaceReferenceId
+              replaceReferenceId,
+              preserveReferenceId: !replaceReferenceId && preserveReferenceId.trim() ? preserveReferenceId.trim() : undefined
             },
             (progress) => {
               setUploadProgress(progress);
@@ -811,6 +912,8 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
 
       // Reset form on success
       setReplaceReferenceId(undefined);
+      setPreserveReferenceId('');
+      setShowPreserveIdPanel(false);
       setTitle('');
       setRightsHolder('');
       setPlatform('');
@@ -1053,21 +1156,75 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
         </div>
       )}
 
+      {/* Inline warning when background refresh fails while existing references remain displayed */}
+      {referencesError && references.length > 0 && (
+        <div className="p-3.5 rounded-lg border border-rose-700/70 bg-rose-950/30 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2.5 text-rose-200">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-semibold text-rose-300">Backend refresh failed — displaying last loaded references</div>
+              <div className="text-rose-200/80 mt-0.5">{referencesError}</div>
+            </div>
+          </div>
+          <button
+            onClick={onRetryLoad || onRefresh}
+            disabled={isLoadingReferences}
+            className="px-3 py-1.5 text-xs font-medium text-rose-200 bg-rose-900/50 border border-rose-700/70 rounded hover:bg-rose-900/80 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            {isLoadingReferences ? 'Retrying...' : 'Retry Retrieval'}
+          </button>
+        </div>
+      )}
+
       {/* References Grid / Cards */}
-      {filteredReferences.length === 0 ? (
-        <div className="p-12 text-center border border-dashed border-slate-800 rounded-lg bg-slate-900/30">
-          <Film className="w-10 h-10 text-slate-600 mx-auto mb-3" />
-          <h3 className="text-sm font-semibold text-slate-300">No reference media registered</h3>
-          <p className="text-xs text-slate-400 mt-1 max-w-md mx-auto">
-            Upload reference video masters (.mp4, .mkv, .mov), register OTT catalog URLs (Hotstar, Netflix, SonyLIV, JioCinema, Prime Video), or connect authorized stream URLs.
+      {referencesError && references.length === 0 ? (
+        <div className="p-10 text-center border border-rose-800/70 rounded-lg bg-rose-950/20">
+          <AlertCircle className="w-10 h-10 text-rose-400 mx-auto mb-3" />
+          <h3 className="text-sm font-semibold text-rose-200">Unable to load Reference Library from backend</h3>
+          <p className="text-xs text-rose-200/80 mt-1.5 max-w-lg mx-auto leading-relaxed">
+            {referencesError}
           </p>
           <button
-            onClick={handleOpenNewRegister}
-            className="mt-4 px-3 py-1.5 text-xs font-medium text-cyan-400 bg-cyan-950/60 border border-cyan-800/60 rounded hover:bg-cyan-900/40 transition-colors cursor-pointer inline-flex items-center gap-1.5"
+            onClick={onRetryLoad || onRefresh}
+            disabled={isLoadingReferences}
+            className="mt-4 px-3.5 py-1.5 text-xs font-medium text-rose-100 bg-rose-900/60 border border-rose-700/80 rounded hover:bg-rose-800/70 transition-colors cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
           >
-            <Upload className="w-3.5 h-3.5" />
-            <span>Register First Reference</span>
+            {isLoadingReferences ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <AlertCircle className="w-3.5 h-3.5" />}
+            <span>{isLoadingReferences ? 'Retrying...' : 'Retry Loading References'}</span>
           </button>
+        </div>
+      ) : isLoadingReferences && !referencesLoaded && references.length === 0 ? (
+        <div className="p-12 text-center border border-slate-800 rounded-lg bg-slate-900/30">
+          <Loader2 className="w-8 h-8 text-cyan-400 animate-spin mx-auto mb-3" />
+          <h3 className="text-sm font-semibold text-slate-300">Loading Reference Library from SQLite database...</h3>
+        </div>
+      ) : filteredReferences.length === 0 ? (
+        <div className="p-12 text-center border border-dashed border-slate-800 rounded-lg bg-slate-900/30">
+          <Film className="w-10 h-10 text-slate-600 mx-auto mb-3" />
+          <h3 className="text-sm font-semibold text-slate-300">
+            {references.length > 0 ? 'No references match the selected filter' : 'No reference media registered'}
+          </h3>
+          <p className="text-xs text-slate-400 mt-1 max-w-md mx-auto">
+            {references.length > 0
+              ? `Showing 0 of ${references.length} registered reference(s) for filter "${filterType}".`
+              : 'Upload reference video masters (.mp4, .mkv, .mov), register OTT catalog URLs (Hotstar, Netflix, SonyLIV, JioCinema, Prime Video), or connect authorized stream URLs.'}
+          </p>
+          {references.length > 0 ? (
+            <button
+              onClick={() => setFilterType('ALL')}
+              className="mt-4 px-3 py-1.5 text-xs font-medium text-cyan-400 bg-cyan-950/60 border border-cyan-800/60 rounded hover:bg-cyan-900/40 transition-colors cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <span>Show All References</span>
+            </button>
+          ) : (
+            <button
+              onClick={handleOpenNewRegister}
+              className="mt-4 px-3 py-1.5 text-xs font-medium text-cyan-400 bg-cyan-950/60 border border-cyan-800/60 rounded hover:bg-cyan-900/40 transition-colors cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>Register First Reference</span>
+            </button>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -1296,6 +1453,47 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
                             {ref.extracted_frame_count ?? ref.fingerprint_count ?? 0}
                           </span>
                         </div>
+                      </div>
+                      <div className="flex items-center justify-between pt-1 border-t border-slate-800/70 text-[10px]">
+                        <span className="text-slate-400 inline-flex items-center gap-1">
+                          <Volume2 className="w-3 h-3 text-cyan-400" />
+                          <span>Audio Index:</span>
+                          <span
+                            className={
+                              ref.audio_extraction_status === 'COMPLETE'
+                                ? 'text-emerald-300 font-semibold'
+                                : ref.audio_extraction_status === 'EXTRACTING'
+                                ? 'text-cyan-300 font-semibold'
+                                : ref.audio_extraction_status === 'PARTIAL'
+                                ? 'text-amber-300 font-semibold'
+                                : 'text-slate-400'
+                            }
+                          >
+                            {ref.audio_fingerprint_count ?? 0}
+                            {ref.expected_audio_segments ? ` / ${ref.expected_audio_segments}` : ''} segs
+                          </span>
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded border text-[9px] font-bold ${
+                            ref.audio_extraction_status === 'COMPLETE'
+                              ? 'bg-emerald-950/70 text-emerald-300 border-emerald-700/70'
+                              : ref.audio_extraction_status === 'EXTRACTING'
+                              ? 'bg-cyan-950/70 text-cyan-300 border-cyan-700/70'
+                              : ref.audio_extraction_status === 'PARTIAL'
+                              ? 'bg-amber-950/70 text-amber-300 border-amber-700/70'
+                              : 'bg-slate-900 text-slate-400 border-slate-800'
+                          }`}
+                        >
+                          {ref.audio_extraction_status === 'EXTRACTING'
+                            ? `EXTRACTING ${(ref.audio_extraction_progress_pct ?? 0).toFixed(0)}%`
+                            : ref.audio_extraction_status === 'COMPLETE'
+                            ? 'AUDIO READY'
+                            : ref.audio_extraction_status === 'PARTIAL'
+                            ? `PARTIAL ${(ref.audio_extraction_progress_pct ?? 0).toFixed(0)}%`
+                            : ref.audio_extraction_status === 'NO_AUDIO_STREAM'
+                            ? 'NO AUDIO'
+                            : 'AUDIO PENDING'}
+                        </span>
                       </div>
                       <div className="w-full bg-slate-900 rounded-full h-1 overflow-hidden">
                         <div
@@ -1858,6 +2056,122 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
                     </div>
                   </div>
 
+                  {/* Full-Duration Acoustic Fingerprinting Status & Completion Card */}
+                  <div className="p-3.5 bg-slate-950 border border-slate-800 rounded-lg space-y-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-semibold text-cyan-300 flex items-center gap-1.5">
+                        <Volume2 className="w-4 h-4 text-cyan-400" />
+                        <span>Acoustic Fingerprinting &amp; Full-Duration Audio Coverage</span>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 text-[10px] font-mono font-bold rounded border ${
+                          selectedRef.audio_extraction_status === 'COMPLETE'
+                            ? 'bg-emerald-950/90 text-emerald-300 border-emerald-500/50'
+                            : selectedRef.audio_extraction_status === 'EXTRACTING'
+                            ? 'bg-cyan-950/90 text-cyan-300 border-cyan-500/50'
+                            : selectedRef.audio_extraction_status === 'PARTIAL'
+                            ? 'bg-amber-950/90 text-amber-300 border-amber-500/50'
+                            : selectedRef.audio_extraction_status === 'FAILED'
+                            ? 'bg-rose-950/90 text-rose-300 border-rose-500/50'
+                            : 'bg-slate-900 text-slate-300 border-slate-700'
+                        }`}
+                      >
+                        {selectedRef.audio_extraction_status === 'EXTRACTING'
+                          ? `EXTRACTING ${(selectedRef.audio_extraction_progress_pct ?? 0).toFixed(1)}%`
+                          : selectedRef.audio_extraction_status || 'NOT_EXTRACTED'}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 p-2.5 bg-slate-900/70 border border-slate-800/80 rounded font-mono text-[11px]">
+                      <div>
+                        <span className="text-slate-500 block text-[10px]">AUDIO SEGMENTS</span>
+                        <span className="text-emerald-300 font-semibold">
+                          {selectedRef.audio_fingerprint_count ?? 0} / {selectedRef.expected_audio_segments ?? 0}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 block text-[10px]">COVERAGE</span>
+                        <span className="text-cyan-300 font-semibold">
+                          {(selectedRef.audio_extraction_progress_pct ?? 0).toFixed(1)}%
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 block text-[10px]">AUDIO SPAN</span>
+                        <span className="text-slate-200">
+                          {formatDurationTimestamp(selectedRef.audio_extracted_duration_sec ?? 0)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 block text-[10px]">CODEC / SAMPLE RATE</span>
+                        <span className="text-slate-300">
+                          {(selectedRef.audio_codec || 'pcm').toUpperCase()} • 8 kHz (2s windows)
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="w-full bg-slate-900 rounded-full h-1.5 overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-300 ${
+                          selectedRef.audio_extraction_status === 'COMPLETE'
+                            ? 'bg-emerald-400'
+                            : selectedRef.audio_extraction_status === 'EXTRACTING'
+                            ? 'bg-cyan-400'
+                            : 'bg-amber-400'
+                        }`}
+                        style={{ width: `${Math.min(100, selectedRef.audio_extraction_progress_pct ?? 0)}%` }}
+                      />
+                    </div>
+
+                    {selectedRef.audio_extraction_error && (
+                      <div className="p-2 bg-amber-950/40 border border-amber-700/60 rounded text-[11px] font-mono text-amber-200">
+                        Audio Diagnostic: {selectedRef.audio_extraction_error}
+                      </div>
+                    )}
+
+                    {audioExtractionFeedback && (
+                      <div
+                        className={`p-2 rounded border text-[11px] font-mono ${
+                          audioExtractionFeedback.type === 'success'
+                            ? 'bg-emerald-950/40 border-emerald-700/60 text-emerald-200'
+                            : 'bg-rose-950/40 border-rose-700/60 text-rose-200'
+                        }`}
+                      >
+                        {audioExtractionFeedback.message}
+                      </div>
+                    )}
+
+                    <div className="pt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                      <span>
+                        {selectedRef.audio_extraction_status === 'COMPLETE'
+                          ? 'Full-duration acoustic index is persisted in SQLite and ready for multimodal & audio-only verification.'
+                          : selectedRef.audio_extraction_status === 'EXTRACTING'
+                          ? 'Chunked audio fingerprinting is streaming in the background; progress refreshes automatically.'
+                          : selectedRef.audio_extraction_status === 'NO_AUDIO_STREAM'
+                          ? 'Source container has no decodable audio stream; visual fingerprinting remains active.'
+                          : 'Resume or extract full-duration audio fingerprints safely without altering existing visual or audio rows.'}
+                      </span>
+                      {selectedRef.source_video_available !== false &&
+                        selectedRef.audio_extraction_status !== 'COMPLETE' &&
+                        selectedRef.audio_extraction_status !== 'NO_AUDIO_STREAM' && (
+                          <button
+                            type="button"
+                            disabled={isExtractingAudio || selectedRef.audio_extraction_status === 'EXTRACTING'}
+                            onClick={() => handleExtractReferenceAudio(selectedRef)}
+                            className="px-2.5 py-1 text-[11px] font-mono font-semibold text-cyan-300 bg-cyan-950/60 hover:bg-cyan-900/60 border border-cyan-700/60 rounded cursor-pointer disabled:opacity-50 inline-flex items-center gap-1"
+                          >
+                            {(isExtractingAudio || selectedRef.audio_extraction_status === 'EXTRACTING') && (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            )}
+                            <span>
+                              {selectedRef.audio_extraction_status === 'PARTIAL'
+                                ? 'Complete Remaining Audio Fingerprints'
+                                : 'Extract Full-Duration Audio Fingerprints'}
+                            </span>
+                          </button>
+                        )}
+                    </div>
+                  </div>
+
                   {/* Full-Video Timeline Scrubber & Pagination Controls (Display-only; all frames remain indexed) */}
                   {(() => {
                     const allFps = selectedRef.fingerprints || [];
@@ -2350,6 +2664,102 @@ export const ReferenceLibraryView: React.FC<ReferenceLibraryViewProps> = ({
                       </label>
                     </div>
                   </div>
+
+                  {!replaceReferenceId && mode === 'upload' && (
+                    <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                      <button
+                        type="button"
+                        disabled={isSubmitting}
+                        onClick={() => setShowPreserveIdPanel((prev) => !prev)}
+                        className="text-[11px] font-medium text-cyan-400 hover:text-cyan-300 transition-colors cursor-pointer flex items-center gap-1.5"
+                      >
+                        <span>{showPreserveIdPanel ? 'Hide' : 'Restore Original Reference ID (Optional)'}</span>
+                        {preserveReferenceId.trim() && (
+                          <span className="font-mono text-[10px] text-emerald-300 bg-emerald-950/60 border border-emerald-700/50 px-1.5 py-0.5 rounded">
+                            {preserveReferenceId.trim()}
+                          </span>
+                        )}
+                      </button>
+
+                      {showPreserveIdPanel && (
+                        <div className="p-3 rounded bg-slate-950/80 border border-slate-800 space-y-2.5">
+                          <p className="text-[11px] text-slate-400 leading-relaxed">
+                            Preserve an exact historical <span className="font-mono text-slate-300">ref_*</span> ID when restoring an original master video. Existing references with the same ID will not be overwritten.
+                          </p>
+                          <div className="grid grid-cols-1 gap-1.5">
+                            {[
+                              {
+                                id: 'ref_1795979035941_uwglhk',
+                                title: 'IND vs NZ – 5th T20I',
+                                rightsHolder: 'BCCI / Star Sports',
+                                assetType: 'LIVE_SPORTS'
+                              },
+                              {
+                                id: 'ref_1795978045769_51kxe',
+                                title: 'Modern Family – Season 1 Episode 1',
+                                rightsHolder: '20th Century Fox Television',
+                                assetType: 'EPISODIC_SERIES'
+                              },
+                              {
+                                id: 'ref_1795974341585_esulnr',
+                                title: 'Taylor Swift – Patient Zero (Official Music Video)',
+                                rightsHolder: 'Taylor Swift / Republic Records',
+                                assetType: 'MUSIC_VIDEO'
+                              }
+                            ].map((preset) => {
+                              const alreadyRegistered = references.some((r) => r.id === preset.id);
+                              const isSelected = preserveReferenceId.trim() === preset.id;
+                              return (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  disabled={isSubmitting || alreadyRegistered}
+                                  onClick={() => {
+                                    setPreserveReferenceId(preset.id);
+                                    if (!title.trim()) setTitle(preset.title);
+                                    if (!rightsHolder.trim()) setRightsHolder(preset.rightsHolder);
+                                    setAssetType(preset.assetType);
+                                  }}
+                                  className={`w-full text-left px-2.5 py-1.5 rounded border text-xs transition-colors flex items-center justify-between gap-2 ${
+                                    isSelected
+                                      ? 'bg-cyan-950/50 border-cyan-500/70 text-cyan-100'
+                                      : alreadyRegistered
+                                      ? 'bg-slate-900/40 border-slate-800/60 text-slate-500 cursor-not-allowed'
+                                      : 'bg-slate-900/70 border-slate-800 text-slate-200 hover:border-slate-700 cursor-pointer'
+                                  }`}
+                                >
+                                  <span className="truncate font-medium">{preset.title}</span>
+                                  <span className="font-mono text-[10px] shrink-0 text-slate-400">
+                                    {alreadyRegistered ? 'Already restored' : preset.id}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              disabled={isSubmitting}
+                              value={preserveReferenceId}
+                              onChange={(e) => setPreserveReferenceId(e.target.value)}
+                              placeholder="Optional exact ref_* ID (leave blank to auto-generate)"
+                              className="flex-1 px-2.5 py-1.5 bg-slate-900 border border-slate-800 rounded text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400 font-mono disabled:opacity-50"
+                            />
+                            {preserveReferenceId.trim() && (
+                              <button
+                                type="button"
+                                disabled={isSubmitting}
+                                onClick={() => setPreserveReferenceId('')}
+                                className="px-2 py-1.5 text-[11px] text-slate-400 hover:text-white border border-slate-800 rounded cursor-pointer"
+                              >
+                                Clear
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {replaceReferenceId && (
                     <div className="space-y-3 pt-2 border-t border-slate-800/80">

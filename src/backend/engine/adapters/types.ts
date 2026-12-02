@@ -33,10 +33,13 @@ export interface AdapterDiagnostic {
   adapterId: string;
   adapterName: string;
   sourceCategory: string;
-  status: 'LIVE_OK' | 'NO_RESULTS' | 'REQUIRES_API_KEY' | 'NETWORK_ERROR';
+  status: 'LIVE_OK' | 'NO_RESULTS' | 'BLOCKED' | 'RATE_LIMITED' | 'REQUIRES_API_KEY' | 'NETWORK_ERROR';
   candidatesFound: number;
   message: string;
   requiresCredentials?: boolean;
+  executedQueries?: string[];
+  httpStatus?: number;
+  providerUsed?: string;
 }
 
 export interface MediaAcquisitionResult {

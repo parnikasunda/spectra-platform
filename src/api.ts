@@ -14,6 +14,10 @@ import {
   SourceAdapterDescriptor,
   AcquisitionWorkflowReport
 } from './types/client.js';
+import {
+  saveReferenceMediaBlob,
+  saveSnapshotToBrowser
+} from './storage/browserPersistence.js';
 
 export type { SourceAdapterDescriptor, AcquisitionWorkflowReport };
 
@@ -271,6 +275,7 @@ export async function uploadChunkedVideoReference(
     sampleInterval?: string | number;
     auditNotes?: string;
     replaceReferenceId?: string;
+    preserveReferenceId?: string;
   },
   onProgress?: (progress: UploadProgress) => void
 ): Promise<ReferenceItem> {
@@ -307,7 +312,8 @@ export async function uploadChunkedVideoReference(
       sourceUrl: metadata.sourceUrl,
       sampleInterval: metadata.sampleInterval || 2.0,
       auditNotes: metadata.auditNotes,
-      replaceReferenceId: metadata.replaceReferenceId
+      replaceReferenceId: metadata.replaceReferenceId,
+      preserveReferenceId: metadata.preserveReferenceId
     })
   });
 
@@ -388,6 +394,13 @@ export async function uploadChunkedVideoReference(
 
   const result = await parseJsonResponse<ReferenceItem>(completeFetched);
 
+  // Persist original video File + latest DB snapshot in browser IndexedDB vault
+  // so refreshing/reopening SPECTRA retains registered references even across container restarts.
+  if (result?.id) {
+    await saveReferenceMediaBlob(result.id, file, file.name).catch(() => false);
+    await syncBackendSnapshotToBrowser({ explicitEmpty: false }).catch(() => false);
+  }
+
   onProgress?.({
     percent: 100,
     currentChunk: totalChunks,
@@ -439,7 +452,11 @@ export async function registerReference(
       method: 'POST',
       body: payload
     });
-    return await parseJsonResponse<ReferenceItem>(fetched);
+    const item = await parseJsonResponse<ReferenceItem>(fetched);
+    if (item?.id) {
+      await syncBackendSnapshotToBrowser({ explicitEmpty: false }).catch(() => false);
+    }
+    return item;
   }
 
   // JSON Stream / Webpage URL Mode
@@ -448,7 +465,11 @@ export async function registerReference(
     body: JSON.stringify(payload),
     headers: { 'Content-Type': 'application/json' }
   });
-  return await parseJsonResponse<ReferenceItem>(fetched);
+  const item = await parseJsonResponse<ReferenceItem>(fetched);
+  if (item?.id) {
+    await syncBackendSnapshotToBrowser({ explicitEmpty: false }).catch(() => false);
+  }
+  return item;
 }
 
 // Backward-compatible aliases for existing callers
@@ -992,5 +1013,313 @@ export async function loadForensicFixtureSuite(): Promise<{ message: string; loa
 export async function clearAllData(): Promise<void> {
   const fetched = await apiFetch('/api/fixtures/clear', { method: 'POST' });
   await parseJsonResponse(fetched);
+}
+
+/**
+ * Stage 1: Persistent Domain Intelligence Registry & Content-Aware Query Plan API
+ */
+export async function fetchDomainIntelligenceRegistry(params?: {
+  classification?: string;
+  accessibility?: string;
+  search?: string;
+  referenceId?: string;
+}): Promise<{
+  domains: import('./types/client.js').DomainIntelligenceRecord[];
+  summary: import('./types/client.js').DomainIntelligenceSummary;
+}> {
+  const qs = new URLSearchParams();
+  if (params?.classification && params.classification !== 'ALL') qs.set('classification', params.classification);
+  if (params?.accessibility && params.accessibility !== 'ALL') qs.set('accessibility', params.accessibility);
+  if (params?.search) qs.set('search', params.search);
+  if (params?.referenceId) qs.set('referenceId', params.referenceId);
+  const fetched = await apiFetch(`/api/discovery/domains?${qs.toString()}`, { cache: 'no-store' });
+  return await parseJsonResponse(fetched);
+}
+
+export async function revisitDomainIntelligence(
+  domain: string,
+  payload?: { target_reference_id?: string; query_keywords?: string }
+): Promise<import('./types/client.js').DomainRevisitReport> {
+  const fetched = await apiFetch(`/api/discovery/domains/${encodeURIComponent(domain)}/revisit`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  });
+  return await parseJsonResponse(fetched);
+}
+
+export async function revisitDomainsBatch(payload?: {
+  domains?: string[];
+  target_reference_id?: string;
+  query_keywords?: string;
+}): Promise<{
+  reports: import('./types/client.js').DomainRevisitReport[];
+  domains: import('./types/client.js').DomainIntelligenceRecord[];
+  summary: import('./types/client.js').DomainIntelligenceSummary;
+}> {
+  const fetched = await apiFetch('/api/discovery/domains/revisit', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  });
+  return await parseJsonResponse(fetched);
+}
+
+export async function fetchContentAwareQueryPlan(params?: {
+  referenceId?: string;
+  title?: string;
+  seasonEpisodeInfo?: string;
+  assetType?: string;
+}): Promise<import('./types/client.js').ContentAwareQueryPlan> {
+  const qs = new URLSearchParams();
+  if (params?.referenceId) qs.set('referenceId', params.referenceId);
+  if (params?.title) qs.set('title', params.title);
+  if (params?.seasonEpisodeInfo) qs.set('seasonEpisodeInfo', params.seasonEpisodeInfo);
+  if (params?.assetType) qs.set('assetType', params.assetType);
+  const fetched = await apiFetch(`/api/discovery/query-plan?${qs.toString()}`, { cache: 'no-store' });
+  return await parseJsonResponse(fetched);
+}
+
+export async function fetchReferenceAudioFingerprints(
+  referenceId: string,
+  options?: { summaryOnly?: boolean }
+): Promise<{
+  reference_id: string;
+  count: number;
+  expected_audio_segments?: number;
+  audio_extracted_duration_sec?: number;
+  audio_extraction_status?: 'NOT_EXTRACTED' | 'EXTRACTING' | 'PARTIAL' | 'COMPLETE' | 'NO_AUDIO_STREAM' | 'FAILED';
+  audio_extraction_progress_pct?: number;
+  audio_codec?: string;
+  audio_extraction_error?: string;
+  audio_fingerprints: import('./types/client.js').AudioFingerprint[];
+}> {
+  const qs = options?.summaryOnly ? '?summary_only=1' : '';
+  const fetched = await apiFetch(`/api/references/${encodeURIComponent(referenceId)}/audio-fingerprints${qs}`, {
+    cache: 'no-store'
+  });
+  return await parseJsonResponse(fetched);
+}
+
+export async function extractReferenceAudioFingerprints(
+  referenceId: string,
+  payload?: {
+    interval_sec?: number;
+    max_duration_sec?: number;
+    start_offset_sec?: number;
+    force_replace?: boolean;
+    background?: boolean;
+    await_completion?: boolean;
+  }
+): Promise<{
+  reference_id: string;
+  audio_probe: any;
+  extracted_segments_count: number;
+  newly_extracted_segments?: number;
+  expected_audio_segments?: number;
+  audio_extracted_duration_sec?: number;
+  audio_extraction_status?: 'NOT_EXTRACTED' | 'EXTRACTING' | 'PARTIAL' | 'COMPLETE' | 'NO_AUDIO_STREAM' | 'FAILED';
+  audio_extraction_progress_pct?: number;
+  audio_codec?: string;
+  resumed_from_sec?: number;
+  background?: boolean;
+  audio_fingerprints: import('./types/client.js').AudioFingerprint[];
+}> {
+  const fetched = await apiFetch(`/api/references/${encodeURIComponent(referenceId)}/extract-audio`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  });
+  return await parseJsonResponse(fetched);
+}
+
+export async function fetchCandidateAudioFingerprints(candidateId: string): Promise<{
+  candidate_id: string;
+  count: number;
+  audio_fingerprints: import('./types/client.js').AudioFingerprint[];
+}> {
+  const fetched = await apiFetch(`/api/candidates/${encodeURIComponent(candidateId)}/audio-fingerprints`, {
+    cache: 'no-store'
+  });
+  return await parseJsonResponse(fetched);
+}
+
+export async function runUnifiedInvestigationWorkflow(payload: {
+  target_reference_id?: string;
+  keywords?: string;
+  candidate_url?: string;
+  revisit_domains?: string[];
+  verify_top_candidates_limit?: number;
+}): Promise<any> {
+  const fetched = await apiFetch('/api/workflow/investigate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  });
+  return await parseJsonResponse(fetched);
+}
+
+export async function fetchStorageHealth(): Promise<{
+  database: {
+    environment: 'CLOUD_RUN_PRODUCTION' | 'LOCAL_DEV_PREVIEW';
+    configuredBackend: 'postgres' | 'sqlite';
+    activeBackend: 'postgres' | 'sqlite';
+    storageMode: 'CLOUD_SQL_AND_GCS' | 'CLOUD_SQL_LOCAL_MEDIA' | 'LOCAL_SQLITE_DEV' | 'EXPLICIT_SQLITE_ROLLBACK' | 'UNAVAILABLE';
+    status: 'HEALTHY' | 'UNAVAILABLE' | 'DEGRADED';
+    durableDatabase: boolean;
+    persistentStorageActive: boolean;
+    productionPersistenceRequired: boolean;
+    postgres: {
+      configured: boolean;
+      connected: boolean;
+      hydrated: boolean;
+      host?: string;
+      database?: string;
+      latencyMs?: number;
+      pendingWrites: number;
+      lastWriteError?: string | null;
+      error?: string | null;
+    };
+    sqlite: {
+      path: string;
+      integrityOk: boolean;
+      error?: string | null;
+    };
+    counts: Record<string, number>;
+    checkedAt: string;
+  };
+  mediaStorage: {
+    enabled: boolean;
+    reachable: boolean;
+    bucket?: string;
+    prefix: string;
+    authMode: 'CLOUD_RUN_IAM_ADC' | 'KEY_FILE_ENV' | 'DISABLED';
+    latencyMs?: number;
+    error?: string;
+  };
+}> {
+  const fetched = await apiFetch('/api/health/storage', { cache: 'no-store' });
+  return await parseJsonResponse(fetched);
+}
+
+export async function createStorageBackup(options?: { includeSnapshot?: boolean }): Promise<{
+  fileName: string;
+  createdAt: string;
+  sha256: string;
+  counts: Record<string, number>;
+  localPath: string;
+  gcsUri: string | null;
+  snapshot?: any;
+}> {
+  const fetched = await apiFetch('/api/storage/backup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ includeSnapshot: Boolean(options?.includeSnapshot) })
+  });
+  return await parseJsonResponse(fetched);
+}
+
+export async function restoreStorageBackup(payload: {
+  snapshot?: any;
+  backupFileName?: string;
+  source?: 'local' | 'gcs';
+  overwriteExisting?: boolean;
+}): Promise<any> {
+  const fetched = await apiFetch('/api/storage/restore-backup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return await parseJsonResponse(fetched);
+}
+
+export async function fetchStorageSnapshot(): Promise<any> {
+  const fetched = await apiFetch('/api/storage/snapshot', { cache: 'no-store' });
+  return await parseJsonResponse(fetched);
+}
+
+export async function syncBackendSnapshotToBrowser(options?: { explicitEmpty?: boolean }): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  const snapshot = await fetchStorageSnapshot();
+  if (!snapshot || typeof snapshot !== 'object') return false;
+  return await saveSnapshotToBrowser(snapshot, options);
+}
+
+/**
+ * Restores a portable snapshot to the backend, automatically switching to 4 MB chunked
+ * delivery when the serialized payload exceeds 4 MB to stay well below proxy limits.
+ */
+export async function restoreSnapshotSmart(
+  snapshot: any,
+  options?: { overwriteExisting?: boolean }
+): Promise<any> {
+  const serialized = JSON.stringify(snapshot);
+  const blob = new Blob([serialized], { type: 'application/json' });
+  const CHUNK_THRESHOLD_BYTES = 4 * 1024 * 1024;
+
+  if (blob.size <= CHUNK_THRESHOLD_BYTES) {
+    return await restoreStorageBackup({
+      snapshot,
+      overwriteExisting: Boolean(options?.overwriteExisting)
+    });
+  }
+
+  const chunkSize = CHUNK_THRESHOLD_BYTES;
+  const totalChunks = Math.ceil(blob.size / chunkSize);
+  const uploadId = `snap_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  let finalResult: any = null;
+
+  for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+    const start = chunkIndex * chunkSize;
+    const end = Math.min(start + chunkSize, blob.size);
+    const formData = new FormData();
+    formData.append('uploadId', uploadId);
+    formData.append('chunkIndex', String(chunkIndex));
+    formData.append('totalChunks', String(totalChunks));
+    formData.append('overwriteExisting', String(Boolean(options?.overwriteExisting)));
+    formData.append('chunk', blob.slice(start, end), `snapshot_part_${chunkIndex}.json`);
+
+    const fetched = await apiFetch('/api/storage/restore-backup-chunk', {
+      method: 'POST',
+      body: formData
+    });
+    finalResult = await parseJsonResponse(fetched);
+  }
+
+  return finalResult;
+}
+
+/**
+ * Re-uploads a persisted original video File/Blob from browser storage in 5 MB chunks
+ * to restore uploads/<file> on the backend without modifying the reference ID or fingerprints.
+ */
+export async function restoreReferenceMediaChunked(
+  referenceId: string,
+  blob: Blob,
+  fileName: string
+): Promise<any> {
+  const chunkSize = 5 * 1024 * 1024;
+  const totalChunks = Math.max(1, Math.ceil(blob.size / chunkSize));
+  const uploadId = `rmed_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  let finalResult: any = null;
+
+  for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+    const start = chunkIndex * chunkSize;
+    const end = Math.min(start + chunkSize, blob.size);
+    const formData = new FormData();
+    formData.append('uploadId', uploadId);
+    formData.append('chunkIndex', String(chunkIndex));
+    formData.append('totalChunks', String(totalChunks));
+    formData.append('fileName', fileName || `${referenceId}.mp4`);
+    formData.append('chunk', blob.slice(start, end), `media_part_${chunkIndex}`);
+
+    const fetched = await apiFetch(`/api/references/${encodeURIComponent(referenceId)}/restore-media-chunk`, {
+      method: 'POST',
+      body: formData
+    });
+    finalResult = await parseJsonResponse(fetched);
+  }
+
+  return finalResult;
 }
 

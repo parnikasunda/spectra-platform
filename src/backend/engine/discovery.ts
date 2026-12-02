@@ -21,6 +21,7 @@ import { VerifierEngine } from './verifier.js';
 import { FingerprintEngine } from './fingerprint.js';
 import { CandidateResearchEngine } from './candidateResearch.js';
 import { SearchCoverageEngine } from './searchCoverage.js';
+import { DomainIntelligenceEngine } from './domainIntelligence.js';
 import { AdapterRegistry, SuspectedPiracyAdapter, O2TvSeriesAdapter, DiscoveredItem } from './adapters/index.js';
 
 export interface DiscoverySweepParams {
@@ -142,19 +143,51 @@ export class DiscoveryEngine {
         ? options.customVariations
         : this.STANDARD_KEYWORD_VARIATIONS;
 
-    const primaryTitle = Array.from(baseTerms)[0];
-    const prioritizedMods: string[] = [];
+    const parsedIdentity = CandidateResearchEngine.parseReferenceTargetIdentity(
+      {
+        title: options.title,
+        season_episode_info: options.seasonEpisodeInfo,
+        asset_type: options.assetType
+      },
+      options.queryKeywords
+    );
 
-    if (options.assetType === 'LIVE_SPORTS' || /\b(vs|t20|t20i|odi|match|league|cup|final)\b/i.test(seText)) {
-      prioritizedMods.push('LIVE', 'LIVE STREAM', 'FULL MATCH', '1080p', 'HD', '4K');
-    } else if (options.assetType === 'EPISODIC' || sMatch || eMatch || codeMatch) {
-      prioritizedMods.push(seasonEpCode, 'SEASON', 'EPISODE', '1080p', 'WEB-DL', 'WEBRip', 'HD');
+    const primaryTitle =
+      parsedIdentity.contentType === 'MUSIC_VIDEO' && parsedIdentity.artistOrCreator && parsedIdentity.trackTitle
+        ? `${parsedIdentity.artistOrCreator} ${parsedIdentity.trackTitle}`.trim()
+        : Array.from(baseTerms)[0];
+
+    const prioritizedMods: string[] = [];
+    const allowedMods = new Set<string>();
+
+    if (parsedIdentity.contentType === 'MUSIC_VIDEO') {
+      ['HD', '1080p', '4K', '2160p'].forEach(m => {
+        prioritizedMods.push(m);
+        allowedMods.add(m.toUpperCase());
+      });
+    } else if (options.assetType === 'LIVE_SPORTS' || parsedIdentity.contentType === 'LIVE_SPORTS' || /\b(vs|t20|t20i|odi|match|league|cup|final)\b/i.test(seText)) {
+      ['LIVE', 'LIVE STREAM', 'FULL MATCH', '1080p', 'HD', '4K', '2160p'].forEach(m => {
+        prioritizedMods.push(m);
+        allowedMods.add(m.toUpperCase());
+      });
+    } else if (options.assetType === 'EPISODIC' || parsedIdentity.contentType === 'EPISODIC' || sMatch || eMatch || codeMatch) {
+      [seasonEpCode, 'SEASON', 'EPISODE', '1080p', 'WEB-DL', 'WEBRip', 'HD', '4K', '2160p'].forEach(m => {
+        prioritizedMods.push(m);
+        allowedMods.add(m.toUpperCase());
+      });
+      allowedMods.add('S01E01');
     } else {
-      prioritizedMods.push('FULL MOVIE', '1080p', '4K', '2160p', 'WEB-DL', 'WEBRip', 'HD');
+      ['FULL MOVIE', '1080p', '4K', '2160p', 'WEB-DL', 'WEBRip', 'HD'].forEach(m => {
+        prioritizedMods.push(m);
+        allowedMods.add(m.toUpperCase());
+      });
     }
 
+    const standardUpper = new Set(this.STANDARD_KEYWORD_VARIATIONS.map(v => v.toUpperCase()));
     for (const v of variations) {
-      const mod = v === 'S01E01' ? seasonEpCode : v;
+      const vUpper = v.trim().toUpperCase();
+      if (standardUpper.has(vUpper) && !allowedMods.has(vUpper)) continue;
+      const mod = vUpper === 'S01E01' ? seasonEpCode : v;
       if (!prioritizedMods.includes(mod)) {
         prioritizedMods.push(mod);
       }
@@ -165,12 +198,34 @@ export class DiscoveryEngine {
       title: options.title,
       queryKeywords: options.queryKeywords,
       seasonEpisodeInfo: options.seasonEpisodeInfo,
-      assetType: options.assetType
+      assetType: options.assetType,
+      customVariations: options.customVariations
     });
     for (const tq of targetedFromResearch) {
       combinations.push(tq);
     }
+    if (parsedIdentity.contentType !== 'MUSIC_VIDEO') {
+      const contentPlan = DomainIntelligenceEngine.buildContentAwareQueryPlan(
+        {
+          title: options.title,
+          season_episode_info: options.seasonEpisodeInfo,
+          asset_type: options.assetType
+        },
+        options.queryKeywords
+      );
+      for (const eq of contentPlan.expanded_queries) {
+        combinations.push(eq);
+      }
+    }
     for (const base of Array.from(baseTerms)) {
+      // For music videos, skip bare artist-only split segments (e.g. "Taylor Swift" without "Patient Zero")
+      if (
+        parsedIdentity.contentType === 'MUSIC_VIDEO' &&
+        parsedIdentity.trackTitle &&
+        !base.toLowerCase().includes(parsedIdentity.trackTitle.toLowerCase())
+      ) {
+        continue;
+      }
       combinations.push(base);
     }
     if (options.seasonEpisodeInfo && !primaryTitle.toLowerCase().includes(options.seasonEpisodeInfo.toLowerCase())) {
@@ -338,7 +393,10 @@ export class DiscoveryEngine {
 
     const configuredSeedSources = SuspectedPiracyAdapter.getConfiguredSeedSources(params.seedSources);
     const o2tvSourceRecord = db.getDiscoverySourceById(O2TvSeriesAdapter.SOURCE_ID);
-    const isO2TvEnabled = o2tvSourceRecord ? o2tvSourceRecord.enabled : true;
+    const isO2TvEnabled =
+      (o2tvSourceRecord ? o2tvSourceRecord.enabled : true) &&
+      parsedTargetIdentity.contentType !== 'LIVE_SPORTS' &&
+      parsedTargetIdentity.contentType !== 'MUSIC_VIDEO';
 
     const job: DiscoveryJob = {
       id: jobId,
@@ -551,9 +609,7 @@ export class DiscoveryEngine {
         if (
           genericTestCheck.isGenericTest ||
           (preliminaryEval.identity_relationship === 'UNRELATED_CONTENT' &&
-            !sourceTypeVal.includes('frame_search') &&
-            !sourceTypeVal.includes('configured_website') &&
-            !item.metadata?.configuredSource)
+            !sourceTypeVal.includes('frame_search'))
         ) {
           rejectedCandidates.push({
             url: normalizedUrl,
@@ -818,6 +874,16 @@ export class DiscoveryEngine {
         completed_at: completedAt,
         error_message: diagnosticMessage
       });
+
+      // Synchronize Persistent Domain Intelligence Registry with seed probes, newly discovered candidates, embeds, and mirrors
+      try {
+        if (seedProbes.length > 0) {
+          DomainIntelligenceEngine.ingestSeedProbesIntoDomainRegistry(db, seedProbes);
+        }
+        DomainIntelligenceEngine.syncRegistryFromDatabase(db);
+      } catch (domErr: any) {
+        console.warn('[Domain Intelligence Sync Notice]', domErr.message);
+      }
 
       // Persist a SearchCoverageSnapshot for historical comparison across investigations and over time
       try {

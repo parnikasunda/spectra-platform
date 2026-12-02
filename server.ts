@@ -11,6 +11,9 @@ import apiRouter from './src/backend/routes.js';
 import { db } from './src/backend/db/database.js';
 import { ensureMasterVideosExist, ensureTaylorSwiftPatientZeroRegistered, loadOptionalForensicTestSuite } from './src/backend/engine/sampleData.js';
 import { SearchCoverageEngine } from './src/backend/engine/searchCoverage.js';
+import { AudioPipeline } from './src/backend/engine/audioPipeline.js';
+import { postgresStore } from './src/backend/storage/postgresStore.js';
+import { gcsMediaStore } from './src/backend/storage/gcsMediaStore.js';
 
 const app = express();
 const PORT =
@@ -44,14 +47,52 @@ app.use('/thumbnails', express.static(thumbnailsDir));
 app.use('/data/thumbnails', express.static(thumbnailsDir));
 app.use('/data/media', express.static(mediaDir));
 
-// Resilient fallback for /thumbnails/:filename — restores from SQLite thumbnail_data or source video if disk file is missing, and never falls through to SPA HTML
-app.get(['/thumbnails/:filename', '/data/thumbnails/:filename'], (req: Request, res: Response) => {
+// Resilient fallback for /uploads/:filename — restores from private GCS when running on a fresh Cloud Run container
+app.get('/uploads/:filename', async (req: Request, res: Response) => {
+  try {
+    const rawName = String(req.params.filename || '');
+    const safeName = path.basename(rawName);
+    if (!safeName || safeName !== rawName || safeName.includes('..')) {
+      return res.status(400).json({ error: 'Invalid media filename' });
+    }
+    const resolvedLocal = path.resolve(uploadsDir, safeName);
+    if (!resolvedLocal.startsWith(uploadsDir + path.sep)) {
+      return res.status(400).json({ error: 'Invalid media path' });
+    }
+    if (fs.existsSync(resolvedLocal)) {
+      return res.sendFile(resolvedLocal);
+    }
+    if (gcsMediaStore.isEnabled()) {
+      const downloaded = await gcsMediaStore.findAndDownloadUploadByFilename(safeName, uploadsDir);
+      if (downloaded && fs.existsSync(downloaded)) {
+        const verifiedPath = path.resolve(downloaded);
+        if (verifiedPath.startsWith(uploadsDir + path.sep)) {
+          return res.sendFile(verifiedPath);
+        }
+      }
+    }
+    return res.status(404).json({ error: `Media file unavailable: ${safeName}` });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to resolve media file' });
+  }
+});
+
+// Resilient fallback for /thumbnails/:filename — restores from SQLite thumbnail_data, source video, or private GCS if disk file is missing, and never falls through to SPA HTML
+app.get(['/thumbnails/:filename', '/data/thumbnails/:filename'], async (req: Request, res: Response) => {
   try {
     const restored = db.getThumbnailByFilenameOrRestore(req.params.filename);
     if (restored) {
       res.setHeader('Content-Type', restored.mimeType);
       res.setHeader('Cache-Control', 'public, max-age=3600');
       return res.status(200).send(restored.buffer);
+    }
+    if (gcsMediaStore.isEnabled()) {
+      const gcsResult = await gcsMediaStore.downloadThumbnailBuffer(req.params.filename, thumbnailsDir);
+      if (gcsResult) {
+        res.setHeader('Content-Type', gcsResult.mimeType);
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        return res.status(200).send(gcsResult.buffer);
+      }
     }
     return res.status(404).json({ error: `Thumbnail image unavailable: ${req.params.filename}` });
   } catch (err: any) {
@@ -116,39 +157,78 @@ async function startServer() {
     });
   }
 
-  try {
-    ensureMasterVideosExist();
-    const frameAudits = db.auditAndRepairReferenceFrameImages();
-    for (const audit of frameAudits) {
+  // Initialize durable PostgreSQL store (if configured/required) and verify GCS bucket reachability BEFORE serving traffic
+  const [pgInit, gcsInit] = await Promise.all([
+    postgresStore.initializeAndHydrate(db),
+    gcsMediaStore.checkHealth()
+  ]);
+  postgresStore.setGcsVerificationStatus(gcsInit);
+
+  const unavailability = postgresStore.isDatabaseUnavailable();
+  if (pgInit.backend === 'postgres') {
+    if (!unavailability.unavailable) {
+      const counts = pgInit.hydratedCounts || {};
       console.log(
-        `[Frame Integrity Audit] "${audit.title}" (${audit.reference_id}): ${audit.retrievable_frame_image_count}/${audit.indexed_frame_count} retrievable images (${audit.image_availability_status}) | repaired(b64=${audit.repaired_from_base64_count}, sibling=${audit.repaired_from_sibling_batch_count}, regen=${audit.regenerated_from_source_video_count}, backfilled_b64=${audit.backfilled_base64_count})`
+        `[Storage Init] PostgreSQL primary store hydrated successfully (${counts.reference_items || 0} references, ${counts.reference_fingerprints || 0} visual fingerprints, ${counts.reference_audio_fingerprints || 0} audio fingerprints). GCS media persistence: ${gcsInit.enabled && gcsInit.reachable ? `verified (${gcsInit.bucket})` : 'local-only (GCS_BUCKET_NAME not set)'}.`
+      );
+    } else {
+      console.error(
+        `[Storage Init] CRITICAL: Persistent storage UNAVAILABLE (${unavailability.reason}). API endpoints will return HTTP 503 instead of showing a false empty Reference Library.`
       );
     }
-    if (process.env.SPECTRA_LOAD_DEMO_FIXTURES === 'true') {
-      console.log('[Server Startup] SPECTRA_LOAD_DEMO_FIXTURES=true — loading optional forensic demo fixtures...');
-      loadOptionalForensicTestSuite();
-    } else {
-      const existingRefs = db.getReferences();
-      console.log(
-        `[Server Startup] Loaded ${existingRefs.length} persisted user reference record(s) from ${db.getDbFilePath()} (demo fixture auto-seeding disabled)`
-      );
-      for (const ref of existingRefs) {
-        const snaps = db.getCoverageSnapshots({ referenceId: ref.id, limit: 1 });
-        if (snaps.length === 0) {
-          const jobsForRef = db.getDiscoveryJobs().filter(j => j.target_reference_id === ref.id);
-          SearchCoverageEngine.recordCoverageSnapshot({
-            referenceId: ref.id,
-            jobId: jobsForRef[0]?.id
-          });
+  } else {
+    console.log(
+      `[Storage Init] Running in local SQLite mode (${db.getDbFilePath()}). GCS media persistence: ${gcsInit.enabled && gcsInit.reachable ? `verified (${gcsInit.bucket})` : 'local-only'}.`
+    );
+  }
+
+  const dbUnavailable = unavailability.unavailable;
+
+  if (!dbUnavailable) {
+    try {
+      ensureMasterVideosExist();
+      const frameAudits = db.auditAndRepairReferenceFrameImages();
+      for (const audit of frameAudits) {
+        console.log(
+          `[Frame Integrity Audit] "${audit.title}" (${audit.reference_id}): ${audit.retrievable_frame_image_count}/${audit.indexed_frame_count} retrievable images (${audit.image_availability_status}) | repaired(b64=${audit.repaired_from_base64_count}, sibling=${audit.repaired_from_sibling_batch_count}, regen=${audit.regenerated_from_source_video_count}, backfilled_b64=${audit.backfilled_base64_count})`
+        );
+      }
+      if (process.env.SPECTRA_LOAD_DEMO_FIXTURES === 'true') {
+        console.log('[Server Startup] SPECTRA_LOAD_DEMO_FIXTURES=true — loading optional forensic demo fixtures...');
+        loadOptionalForensicTestSuite();
+      } else {
+        const existingRefs = db.getReferences();
+        console.log(
+          `[Server Startup] Loaded ${existingRefs.length} persisted user reference record(s) from ${db.getDbFilePath()} (demo fixture auto-seeding disabled)`
+        );
+        for (const ref of existingRefs) {
+          const snaps = db.getCoverageSnapshots({ referenceId: ref.id, limit: 1 });
+          if (snaps.length === 0) {
+            const jobsForRef = db.getDiscoveryJobs().filter(j => j.target_reference_id === ref.id);
+            SearchCoverageEngine.recordCoverageSnapshot({
+              referenceId: ref.id,
+              jobId: jobsForRef[0]?.id
+            });
+          }
         }
       }
+      if (postgresStore.isPostgresConfigured()) {
+        await postgresStore.flush();
+      }
+    } catch (initErr: any) {
+      console.warn('[Server Startup] Initialization notice:', initErr.message);
     }
-  } catch (initErr: any) {
-    console.warn('[Server Startup] Initialization notice:', initErr.message);
   }
 
   app.listen(Number(PORT), '0.0.0.0', () => {
     console.log(`Argus Anti-Piracy Platform server listening on port ${PORT}`);
+    // Safely complete any partial/missing reference audio fingerprints in the background
+    // without clearing existing audio rows or blocking server startup.
+    if (!postgresStore.isDatabaseUnavailable().unavailable) {
+      setTimeout(() => {
+        void AudioPipeline.backfillIncompleteReferencesAudio();
+      }, 1500);
+    }
   });
 }
 

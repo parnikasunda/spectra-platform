@@ -8,16 +8,101 @@ import multer from 'multer';
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { db } from './db/database.js';
+import { db, ArgusDatabase } from './db/database.js';
 import { FingerprintEngine } from './engine/fingerprint.js';
+import { AudioPipeline } from './engine/audioPipeline.js';
 import { DiscoveryEngine } from './engine/discovery.js';
 import { SearchCoverageEngine } from './engine/searchCoverage.js';
+import { DomainIntelligenceEngine } from './engine/domainIntelligence.js';
 import { VerifierEngine } from './engine/verifier.js';
 import { SuspectedPiracyAdapter } from './engine/adapters/index.js';
 import { loadOptionalForensicTestSuite } from './engine/sampleData.js';
 import { ReferenceItem, FrameFingerprint, CandidateItem, DiscoveryPresetMode } from './types.js';
+import { postgresStore, PortableBackupSnapshot } from './storage/postgresStore.js';
+import { gcsMediaStore } from './storage/gcsMediaStore.js';
 
 const router = Router();
+
+const thumbnailsDir = path.resolve(process.cwd(), 'data', 'thumbnails');
+const backupsDir = path.resolve(process.cwd(), 'data', 'backups');
+const PRESERVED_REFERENCE_ID_REGEX = /^ref_[a-zA-Z0-9_-]{4,80}$/;
+
+function validatePreserveReferenceId(raw: unknown): { valid: boolean; value?: string; error?: string } {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return { valid: true };
+  }
+  const trimmed = String(raw).trim();
+  if (!PRESERVED_REFERENCE_ID_REGEX.test(trimmed)) {
+    return {
+      valid: false,
+      error: 'Invalid preserveReferenceId format. Expected ref_<alphanumeric/underscore/hyphen> (8–84 characters).'
+    };
+  }
+  return { valid: true, value: trimmed };
+}
+
+async function syncReferenceAssetsToGcs(
+  refId: string,
+  localMediaPath: string | undefined,
+  fingerprints: FrameFingerprint[]
+): Promise<{ enabled: boolean; mediaUploaded: boolean; mediaObjectUri?: string; thumbnailsUploaded: number; thumbnailsFailed: number }> {
+  if (!gcsMediaStore.isEnabled()) {
+    return { enabled: false, mediaUploaded: false, thumbnailsUploaded: 0, thumbnailsFailed: 0 };
+  }
+  let mediaUploaded = false;
+  let mediaObjectUri: string | undefined;
+  if (localMediaPath && fs.existsSync(localMediaPath)) {
+    try {
+      const uploaded = await gcsMediaStore.uploadReferenceMedia(refId, localMediaPath);
+      if (uploaded) {
+        mediaUploaded = true;
+        mediaObjectUri = uploaded.gcsUri;
+      }
+    } catch (err: any) {
+      console.warn(`[GCS Media Sync] Failed to upload source video for ${refId}:`, err?.message || err);
+    }
+  }
+  const thumbPaths = new Set<string>();
+  for (const fp of fingerprints) {
+    const candidate = fp.thumbnail_url || fp.thumbnail_path;
+    if (candidate && candidate.includes('/thumbnails/')) {
+      const base = path.basename(candidate);
+      if (base) {
+        const full = path.resolve(thumbnailsDir, base);
+        if (full.startsWith(thumbnailsDir + path.sep) && fs.existsSync(full)) {
+          thumbPaths.add(full);
+        }
+      }
+    }
+  }
+  const batch = await gcsMediaStore.uploadThumbnailsBatch(Array.from(thumbPaths));
+  return {
+    enabled: true,
+    mediaUploaded,
+    mediaObjectUri,
+    thumbnailsUploaded: batch.uploaded,
+    thumbnailsFailed: batch.failed
+  };
+}
+
+// Fail-loudly database availability gate: when PostgreSQL is configured and unreachable,
+// return HTTP 503 instead of ever presenting an empty Reference Library.
+router.use((req: Request, res: Response, next: NextFunction) => {
+  const exemptPaths = ['/health/storage', '/config/upload', '/config/providers', '/storage/migrate-sqlite-to-postgres'];
+  if (exemptPaths.some(p => req.path === p || req.path.startsWith(p + '/'))) {
+    return next();
+  }
+  const availability = postgresStore.isDatabaseUnavailable();
+  if (availability.unavailable) {
+    res.setHeader('Content-Type', 'application/json');
+    return res.status(503).json({
+      error: `Database unavailable: ${availability.reason || 'Configured PostgreSQL database could not be reached'}. Refusing to return an empty Reference Library.`,
+      storageStatus: 'UNAVAILABLE',
+      backend: 'postgres'
+    });
+  }
+  return next();
+});
 
 // Ensure upload and staging directories exist
 const uploadsDir = path.resolve(process.cwd(), 'uploads');
@@ -102,6 +187,7 @@ interface UploadSession {
   uploadId: string;
   allocatedRefId?: string;
   replaceReferenceId?: string;
+  preserveReferenceId?: string;
   fileName: string;
   fileSize: number;
   totalChunks: number;
@@ -332,7 +418,9 @@ router.post('/uploads/init', (req: Request, res: Response) => {
       sourceUrl,
       sampleInterval, 
       auditNotes,
-      replaceReferenceId
+      replaceReferenceId,
+      preserveReferenceId,
+      preserve_reference_id
     } = req.body || {};
 
     if (!fileName || typeof fileName !== 'string') {
@@ -346,6 +434,23 @@ router.post('/uploads/init', (req: Request, res: Response) => {
     }
     if (!rightsHolder || !String(rightsHolder).trim()) {
       return res.status(400).json({ error: 'Rights holder is required for legal chain of custody' });
+    }
+
+    const rawPreserveId = preserveReferenceId ?? preserve_reference_id;
+    const preserveCheck = validatePreserveReferenceId(rawPreserveId);
+    if (!preserveCheck.valid) {
+      return res.status(400).json({ error: preserveCheck.error });
+    }
+    const validatedPreserveId = preserveCheck.value;
+    const normalizedReplaceId = replaceReferenceId ? String(replaceReferenceId).trim() : undefined;
+
+    if (validatedPreserveId && !normalizedReplaceId) {
+      const existingById = db.getReferenceById(validatedPreserveId);
+      if (existingById && existingById.status === 'FINGERPRINTED' && (existingById.fingerprint_count || 0) > 0) {
+        return res.status(409).json({
+          error: `Reference ID "${validatedPreserveId}" (${existingById.title}) already exists with ${existingById.fingerprint_count} fingerprints. Refusing to overwrite without explicit replaceReferenceId.`
+        });
+      }
     }
 
     const maxSizeBytes = getMaxUploadSizeMB() * 1024 * 1024;
@@ -364,14 +469,15 @@ router.post('/uploads/init', (req: Request, res: Response) => {
       fs.mkdirSync(tempDir, { recursive: true });
     }
 
-    const allocatedRefId = replaceReferenceId
-      ? String(replaceReferenceId).trim()
-      : `ref_${Date.now()}_${Math.random().toString(36).substring(7)}`;
+    const allocatedRefId = normalizedReplaceId
+      ? normalizedReplaceId
+      : validatedPreserveId || `ref_${Date.now()}_${Math.random().toString(36).substring(7)}`;
 
     const session: UploadSession = {
       uploadId,
       allocatedRefId,
-      replaceReferenceId: replaceReferenceId ? String(replaceReferenceId).trim() : undefined,
+      replaceReferenceId: normalizedReplaceId,
+      preserveReferenceId: validatedPreserveId,
       fileName,
       fileSize,
       totalChunks,
@@ -535,16 +641,20 @@ router.post('/uploads/complete', async (req: Request, res: Response) => {
       stream.on('error', err => reject(err));
     });
 
-    const existingTarget = findMatchingExistingReference({
-      replaceReferenceId: session.replaceReferenceId,
-      title: session.title,
-      rightsHolder: session.rightsHolder,
-      seasonEpisodeInfo: session.seasonEpisodeInfo,
-      sourceUrl: session.sourceUrl,
-      provenanceSha256: provenanceHash,
-      isDirectFileUpload: true
-    });
-    const refId = existingTarget
+    const existingTarget = session.preserveReferenceId
+      ? db.getReferenceById(session.preserveReferenceId)
+      : findMatchingExistingReference({
+          replaceReferenceId: session.replaceReferenceId,
+          title: session.title,
+          rightsHolder: session.rightsHolder,
+          seasonEpisodeInfo: session.seasonEpisodeInfo,
+          sourceUrl: session.sourceUrl,
+          provenanceSha256: provenanceHash,
+          isDirectFileUpload: true
+        });
+    const refId = session.preserveReferenceId
+      ? session.preserveReferenceId
+      : existingTarget
       ? existingTarget.id
       : session.allocatedRefId || `ref_${Date.now()}_${Math.random().toString(36).substring(7)}`;
     const now = new Date().toISOString();
@@ -727,15 +837,30 @@ router.post('/uploads/complete', async (req: Request, res: Response) => {
         replaceExistingFingerprints: reusableExistingFps.length === 0
       });
 
+      // Automatically extract full-duration audio fingerprints (await for <= 6 min videos; stream in background for longer media)
+      const audioResult = await AudioPipeline.ensureReferenceAudioExtracted(persisted.reference.id, {
+        intervalSec: 2,
+        forceReplace: false,
+        awaitCompletion: (probe.duration_sec || 0) <= 360,
+        sourceMediaPath: finalFilePath
+      });
+      const gcsSync = await syncReferenceAssetsToGcs(persisted.reference.id, finalFilePath, persisted.fingerprints);
+      if (postgresStore.isPostgresConfigured()) {
+        await postgresStore.flush();
+      }
+      const refreshedRef = db.getReferenceById(persisted.reference.id) || persisted.reference;
+
       activeUploadSessions.delete(uploadId);
       persistUploadSessionsRegistry();
 
       return res.status(201).json({
         success: true,
-        data: { ...persisted.reference, fingerprints: persisted.fingerprints },
+        data: { ...refreshedRef, fingerprints: persisted.fingerprints },
         fingerprintsExtracted: persisted.fingerprints.length,
-        expectedFrameCount: persisted.reference.expected_frame_count,
-        extractionStatus: persisted.reference.extraction_status
+        expectedFrameCount: refreshedRef.expected_frame_count,
+        extractionStatus: refreshedRef.extraction_status,
+        audioExtraction: audioResult,
+        gcsSync
       });
     } catch (extractErr: any) {
       activeUploadSessions.delete(uploadId);
@@ -849,6 +974,8 @@ router.get('/stats', (_req: Request, res: Response) => {
 // -------------------------------------------------------------
 router.get('/references', (_req: Request, res: Response) => {
   res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
   try {
     const refs = db.getReferences();
     return res.json({ success: true, data: refs });
@@ -859,6 +986,8 @@ router.get('/references', (_req: Request, res: Response) => {
 
 router.get('/references/:id', (req: Request, res: Response) => {
   res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
   try {
     const ref = db.getReferenceById(req.params.id);
     if (!ref) {
@@ -1351,13 +1480,30 @@ async function handleRegisterReference(req: Request, res: Response) {
     }
 
     const replaceReferenceId = req.body?.replaceReferenceId || req.body?.replace_reference_id;
-    const existingTarget = findMatchingExistingReference({
-      replaceReferenceId: replaceReferenceId ? String(replaceReferenceId).trim() : undefined,
-      title: String(title),
-      rightsHolder: String(rightsHolder),
-      seasonEpisodeInfo: seasonEpisodeInput ? String(seasonEpisodeInput) : undefined,
-      sourceUrl: sourceUrl ? String(sourceUrl) : undefined
-    });
+    const rawPreserveId = req.body?.preserveReferenceId || req.body?.preserve_reference_id;
+    const preserveCheck = validatePreserveReferenceId(rawPreserveId);
+    if (!preserveCheck.valid) {
+      return res.status(400).json({ error: preserveCheck.error });
+    }
+    const validatedPreserveId = preserveCheck.value;
+    if (validatedPreserveId && !replaceReferenceId) {
+      const existingById = db.getReferenceById(validatedPreserveId);
+      if (existingById && existingById.status === 'FINGERPRINTED' && (existingById.fingerprint_count || 0) > 0) {
+        return res.status(409).json({
+          error: `Reference ID "${validatedPreserveId}" (${existingById.title}) already exists with ${existingById.fingerprint_count} fingerprints. Refusing to overwrite without explicit replaceReferenceId.`
+        });
+      }
+    }
+
+    const existingTarget = validatedPreserveId
+      ? db.getReferenceById(validatedPreserveId)
+      : findMatchingExistingReference({
+          replaceReferenceId: replaceReferenceId ? String(replaceReferenceId).trim() : undefined,
+          title: String(title),
+          rightsHolder: String(rightsHolder),
+          seasonEpisodeInfo: seasonEpisodeInput ? String(seasonEpisodeInput) : undefined,
+          sourceUrl: sourceUrl ? String(sourceUrl) : undefined
+        });
     const existingFps = existingTarget ? db.getReferenceFingerprints(existingTarget.id) : [];
     const isExistingFingerprinted = Boolean(
       existingTarget &&
@@ -1368,7 +1514,11 @@ async function handleRegisterReference(req: Request, res: Response) {
     );
 
     const intervalSec = parseFloat(sampleInterval) || 2.0;
-    const refId = existingTarget ? existingTarget.id : `ref_${Date.now()}_${Math.random().toString(36).substring(7)}`;
+    const refId = validatedPreserveId
+      ? validatedPreserveId
+      : existingTarget
+      ? existingTarget.id
+      : `ref_${Date.now()}_${Math.random().toString(36).substring(7)}`;
     const now = new Date().toISOString();
 
     let filePath: string | undefined;
@@ -1942,6 +2092,19 @@ async function handleRegisterReference(req: Request, res: Response) {
         replaceExistingFingerprints: true
       });
 
+      const resolvedAudioSrc = filePath || (fs.existsSync(mediaTarget) ? mediaTarget : undefined);
+      const audioResult = await AudioPipeline.ensureReferenceAudioExtracted(persisted.reference.id, {
+        intervalSec: 2,
+        forceReplace: false,
+        awaitCompletion: (probe.duration_sec || 0) <= 360,
+        sourceMediaPath: resolvedAudioSrc
+      });
+      const gcsSync = await syncReferenceAssetsToGcs(persisted.reference.id, resolvedAudioSrc, persisted.fingerprints);
+      if (postgresStore.isPostgresConfigured()) {
+        await postgresStore.flush();
+      }
+      const refreshedRef = db.getReferenceById(persisted.reference.id) || persisted.reference;
+
       const completedWorkflow = FingerprintEngine.buildAcquisitionWorkflowReport({
         inspection: acquiredInspectionObj,
         localFileUpload: Boolean(req.file),
@@ -1950,8 +2113,8 @@ async function handleRegisterReference(req: Request, res: Response) {
         mediaValidated: true,
         probe,
         extractedFrames: persisted.fingerprints.length,
-        expectedFrames: persisted.reference.expected_frame_count ?? samplingPlan.expectedFrameCount,
-        verifiedImages: persisted.reference.retrievable_frame_image_count ?? persisted.fingerprints.length,
+        expectedFrames: refreshedRef.expected_frame_count ?? samplingPlan.expectedFrameCount,
+        verifiedImages: refreshedRef.retrievable_frame_image_count ?? persisted.fingerprints.length,
         isComplete: persisted.isComplete,
         resumedFromBytes: acquiredResumedFromBytes,
         attemptedMethods: acquiredInspectionObj?.attemptedMethods
@@ -1964,10 +2127,12 @@ async function handleRegisterReference(req: Request, res: Response) {
         inspection: acquiredInspectionObj,
         attemptedMethods: acquiredInspectionObj?.attemptedMethods || [],
         workflow: completedWorkflow,
-        data: { ...persisted.reference, fingerprints: persisted.fingerprints },
+        data: { ...refreshedRef, fingerprints: persisted.fingerprints },
         fingerprintsExtracted: persisted.fingerprints.length,
-        expectedFrameCount: persisted.reference.expected_frame_count ?? samplingPlan.expectedFrameCount,
-        extractionStatus: persisted.reference.extraction_status || (persisted.isComplete ? 'COMPLETE' : 'PARTIAL')
+        expectedFrameCount: refreshedRef.expected_frame_count ?? samplingPlan.expectedFrameCount,
+        extractionStatus: refreshedRef.extraction_status || (persisted.isComplete ? 'COMPLETE' : 'PARTIAL'),
+        audioExtraction: audioResult,
+        gcsSync
       });
     } catch (extractErr: any) {
       if (extractErr?.code === 'EXTRACTION_INTERRUPTED' && Array.isArray(extractErr.partialFrames)) {
@@ -2625,6 +2790,19 @@ async function handleAttachOrAcquireReferenceMedia(req: Request, res: Response) 
       replaceExistingFingerprints: reusableExistingFps.length === 0
     });
 
+    const attachAudioSrc = filePath || (mediaTarget && fs.existsSync(mediaTarget) ? mediaTarget : undefined);
+    const audioResult = await AudioPipeline.ensureReferenceAudioExtracted(persisted.reference.id, {
+      intervalSec: 2,
+      forceReplace: false,
+      awaitCompletion: (probe.duration_sec || 0) <= 360,
+      sourceMediaPath: attachAudioSrc
+    });
+    const gcsSync = await syncReferenceAssetsToGcs(persisted.reference.id, attachAudioSrc, persisted.fingerprints);
+    if (postgresStore.isPostgresConfigured()) {
+      await postgresStore.flush();
+    }
+    const refreshedRef = db.getReferenceById(persisted.reference.id) || persisted.reference;
+
     // Re-evaluate any previously discovered candidates linked to this reference now that reference fingerprints exist
     const linkedCandidates = db.getCandidates({ referenceId: existing.id });
     for (const cand of linkedCandidates) {
@@ -2641,8 +2819,8 @@ async function handleAttachOrAcquireReferenceMedia(req: Request, res: Response) 
       mediaValidated: true,
       probe,
       extractedFrames: persisted.fingerprints.length,
-      expectedFrames: persisted.reference.expected_frame_count ?? samplingPlan.expectedFrameCount,
-      verifiedImages: persisted.reference.retrievable_frame_image_count ?? persisted.fingerprints.length,
+      expectedFrames: refreshedRef.expected_frame_count ?? samplingPlan.expectedFrameCount,
+      verifiedImages: refreshedRef.retrievable_frame_image_count ?? persisted.fingerprints.length,
       isComplete: persisted.isComplete,
       resumedFromBytes: acquiredResumedFromBytes,
       attemptedMethods: acquiredInspectionResult?.attemptedMethods
@@ -2657,11 +2835,13 @@ async function handleAttachOrAcquireReferenceMedia(req: Request, res: Response) 
       workflow: completedWorkflow,
       message: persisted.isComplete
         ? `Authorized reference media decoded (${persisted.fingerprints.length} keyframes). Status transitioned to FINGERPRINTED.`
-        : `Authorized reference media partially processed (${persisted.fingerprints.length}/${persisted.reference.expected_frame_count} keyframes). Status is ${persisted.reference.status}.`,
-      data: { ...persisted.reference, fingerprints: persisted.fingerprints },
+        : `Authorized reference media partially processed (${persisted.fingerprints.length}/${refreshedRef.expected_frame_count} keyframes). Status is ${refreshedRef.status}.`,
+      data: { ...refreshedRef, fingerprints: persisted.fingerprints },
       fingerprintsExtracted: persisted.fingerprints.length,
-      expectedFrameCount: persisted.reference.expected_frame_count,
-      extractionStatus: persisted.reference.extraction_status
+      expectedFrameCount: refreshedRef.expected_frame_count,
+      extractionStatus: refreshedRef.extraction_status,
+      audioExtraction: audioResult,
+      gcsSync
     });
   } catch (err: any) {
     console.warn('[Attach Reference Media Notice]', err.message);
@@ -2677,7 +2857,7 @@ router.post('/references/:id/acquire-media', handleUpload, handleAttachOrAcquire
  * Update metadata or transition status between METADATA_REGISTERED and AWAITING_AUTHORIZED_MEDIA.
  * Strictly forbids marking a reference as FINGERPRINTED or REGISTERED without valid extracted fingerprints.
  */
-router.post('/references/:id/transition-status', (req: Request, res: Response) => {
+router.post('/references/:id/transition-status', async (req: Request, res: Response) => {
   res.setHeader('Content-Type', 'application/json');
   try {
     const existing = db.getReferenceById(req.params.id);
@@ -2708,6 +2888,9 @@ router.post('/references/:id/transition-status', (req: Request, res: Response) =
     };
 
     db.upsertReference(updated);
+    if (postgresStore.isPostgresConfigured()) {
+      await postgresStore.flush();
+    }
     const saved = db.getReferenceById(existing.id);
     return res.json({
       success: true,
@@ -2718,10 +2901,18 @@ router.post('/references/:id/transition-status', (req: Request, res: Response) =
   }
 });
 
-router.delete('/references/:id', (req: Request, res: Response) => {
+router.delete('/references/:id', async (req: Request, res: Response) => {
   res.setHeader('Content-Type', 'application/json');
   try {
+    if (ArgusDatabase.PROTECTED_USER_REFERENCE_IDS.has(req.params.id)) {
+      return res.status(403).json({
+        error: `Reference "${req.params.id}" is permanently protected and cannot be deleted.`
+      });
+    }
     const success = db.deleteReference(req.params.id);
+    if (postgresStore.isPostgresConfigured()) {
+      await postgresStore.flush();
+    }
     return res.json({ success });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to delete reference' });
@@ -2841,6 +3032,10 @@ router.post('/discovery/seeds/probe', async (req: Request, res: Response) => {
       configured.map(seed => SuspectedPiracyAdapter.probeSeedSource(seed, 4500))
     );
     const sanitized = probes.map(({ html: _h, ...rest }) => rest);
+    try {
+      DomainIntelligenceEngine.ingestSeedProbesIntoDomainRegistry(db, sanitized);
+      DomainIntelligenceEngine.syncRegistryFromDatabase(db);
+    } catch {}
     return res.json({
       success: true,
       data: {
@@ -2851,6 +3046,145 @@ router.post('/discovery/seeds/probe', async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to probe discovery seed sources' });
+  }
+});
+
+// -------------------------------------------------------------
+// Stage 1: Persistent Domain Intelligence Registry & Content-Aware Query Plan
+// -------------------------------------------------------------
+router.get('/discovery/query-plan', (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const referenceId = req.query.referenceId ? String(req.query.referenceId) : undefined;
+    const title = req.query.title ? String(req.query.title) : '';
+    const seasonEpisodeInfo = req.query.seasonEpisodeInfo ? String(req.query.seasonEpisodeInfo) : undefined;
+    const assetType = req.query.assetType ? String(req.query.assetType) : undefined;
+
+    const ref = referenceId ? db.getReferenceById(referenceId) : db.getReferences()[0] || null;
+    const plan = DomainIntelligenceEngine.buildContentAwareQueryPlan(
+      ref || {
+        title: title || 'Modern Family S01E01',
+        season_episode_info: seasonEpisodeInfo,
+        asset_type: assetType
+      },
+      title || undefined
+    );
+    return res.json({ success: true, data: plan });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to generate content-aware query plan' });
+  }
+});
+
+router.get('/discovery/domains', (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    DomainIntelligenceEngine.syncRegistryFromDatabase(db);
+    const classification = req.query.classification ? String(req.query.classification) : undefined;
+    const accessibility = req.query.accessibility ? String(req.query.accessibility) : undefined;
+    const search = req.query.search ? String(req.query.search) : undefined;
+    const referenceId = req.query.referenceId ? String(req.query.referenceId) : undefined;
+
+    const domains = db.getAllDomainIntelligenceRecords({
+      classification,
+      accessibility,
+      search,
+      referenceId
+    });
+    const summary = db.getDomainIntelligenceSummary();
+
+    return res.json({
+      success: true,
+      data: {
+        domains,
+        summary
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to retrieve Domain Intelligence Registry' });
+  }
+});
+
+router.get('/discovery/domains/:domain', (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    DomainIntelligenceEngine.syncRegistryFromDatabase(db);
+    const record = db.getDomainIntelligenceRecord(req.params.domain);
+    if (!record) {
+      return res.status(404).json({ error: `Domain "${req.params.domain}" not found in Domain Intelligence Registry` });
+    }
+    return res.json({ success: true, data: record });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to retrieve domain intelligence record' });
+  }
+});
+
+router.post('/discovery/domains/sync', (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const domains = DomainIntelligenceEngine.syncRegistryFromDatabase(db);
+    const summary = db.getDomainIntelligenceSummary();
+    return res.json({
+      success: true,
+      data: {
+        domains,
+        summary
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to synchronize Domain Intelligence Registry' });
+  }
+});
+
+router.post('/discovery/domains/:domain/revisit', async (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const targetReferenceId = req.body?.target_reference_id || req.body?.targetReferenceId;
+    const queryKeywords = req.body?.query_keywords || req.body?.queryKeywords;
+    const report = await DomainIntelligenceEngine.revisitDomain(db, req.params.domain, {
+      targetReferenceId,
+      queryKeywords
+    });
+    return res.json({
+      success: true,
+      data: report
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to revisit domain' });
+  }
+});
+
+router.post('/discovery/domains/revisit', async (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const domainsInput: string[] = Array.isArray(req.body?.domains)
+      ? req.body.domains
+      : db
+          .getAllDomainIntelligenceRecords()
+          .slice(0, 5)
+          .map(d => d.domain);
+    const targetReferenceId = req.body?.target_reference_id || req.body?.targetReferenceId;
+    const queryKeywords = req.body?.query_keywords || req.body?.queryKeywords;
+
+    const reports = [];
+    for (const dom of domainsInput.slice(0, 10)) {
+      const rep = await DomainIntelligenceEngine.revisitDomain(db, dom, {
+        targetReferenceId,
+        queryKeywords
+      });
+      reports.push(rep);
+    }
+    const domains = db.getAllDomainIntelligenceRecords();
+    const summary = db.getDomainIntelligenceSummary();
+    return res.json({
+      success: true,
+      data: {
+        reports,
+        domains,
+        summary
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to revisit domains' });
   }
 });
 
@@ -3043,6 +3377,9 @@ router.post('/candidates/verify/:id', async (req: Request, res: Response) => {
     db.updateCandidateVerification(req.params.id, {
       comparison_stage: 'COMPARED'
     });
+    try {
+      DomainIntelligenceEngine.syncRegistryFromDatabase(db);
+    } catch {}
     return res.json({ success: true, data: result });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Candidate verification failed' });
@@ -3238,6 +3575,708 @@ router.post('/fixtures/clear', (req: Request, res: Response) => {
     });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to clear synthetic fixtures' });
+  }
+});
+
+// -------------------------------------------------------------
+// Stage 4: Audio Extraction & Persistent Audio Fingerprinting Endpoints
+// -------------------------------------------------------------
+router.get('/references/:id/audio-fingerprints', (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const ref = db.getReferenceById(req.params.id);
+    if (!ref) {
+      return res.status(404).json({ error: 'Reference item not found' });
+    }
+    const summaryOnly = req.query.summary_only === '1' || req.query.summary_only === 'true';
+    const summary = db.getReferenceAudioSummary(ref.id, ref.duration_sec);
+    const audioFingerprints = summaryOnly ? [] : db.getReferenceAudioFingerprints(ref.id);
+    return res.json({
+      success: true,
+      data: {
+        reference_id: ref.id,
+        count: summary.audio_fingerprint_count,
+        expected_audio_segments: summary.expected_audio_segments,
+        audio_extracted_duration_sec: summary.audio_extracted_duration_sec,
+        audio_extraction_status: summary.audio_extraction_status,
+        audio_extraction_progress_pct: summary.audio_extraction_progress_pct,
+        audio_codec: summary.audio_codec,
+        audio_extraction_error: summary.audio_extraction_error,
+        audio_fingerprints: audioFingerprints
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to retrieve reference audio fingerprints' });
+  }
+});
+
+router.post('/references/:id/extract-audio', async (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const ref = db.getReferenceById(req.params.id);
+    if (!ref) {
+      return res.status(404).json({ error: 'Reference item not found' });
+    }
+    const videoPath = db.resolveExistingReferenceVideoPath(ref);
+    if (!videoPath) {
+      return res.status(422).json({
+        success: false,
+        error: 'Reference source video file is not available on disk for audio extraction.'
+      });
+    }
+
+    const intervalSec = Number(req.body?.interval_sec ?? req.body?.intervalSec ?? 2.0);
+    const explicitMaxDuration = req.body?.max_duration_sec ?? req.body?.maxDurationSec;
+    const maxDurationSec =
+      explicitMaxDuration !== undefined && Number(explicitMaxDuration) > 0
+        ? Number(explicitMaxDuration)
+        : undefined;
+    const explicitStartOffset = req.body?.start_offset_sec ?? req.body?.startOffsetSec;
+    const startOffsetSec =
+      explicitStartOffset !== undefined && Number(explicitStartOffset) >= 0
+        ? Number(explicitStartOffset)
+        : undefined;
+    const forceReplace = req.body?.force_replace === true || req.body?.forceReplace === true;
+    const explicitAwait = req.body?.await_completion ?? req.body?.awaitCompletion;
+    const runInBackground =
+      req.body?.background === true ||
+      (explicitAwait !== true && (ref.duration_sec || 0) > 360 && !maxDurationSec);
+
+    const probe = await FingerprintEngine.probeAudioStreamMetadata(videoPath);
+    if (!probe.hasAudioStream) {
+      db.setReferenceAudioExtractionState(ref.id, {
+        status: 'NO_AUDIO_STREAM',
+        progressPct: 0,
+        extractedSegments: ref.audio_fingerprint_count || 0,
+        expectedSegments: 0,
+        extractedDurationSec: 0,
+        error: probe.probeError || 'No decodable audio stream found.'
+      });
+      return res.status(422).json({
+        success: false,
+        error: 'No decodable audio stream was found in the reference media container.',
+        audioProbe: probe
+      });
+    }
+
+    const result = await AudioPipeline.ensureReferenceAudioExtracted(ref.id, {
+      intervalSec,
+      forceReplace,
+      awaitCompletion: !runInBackground,
+      sourceMediaPath: videoPath,
+      startOffsetSec,
+      maxDurationSec
+    });
+
+    const summary = db.getReferenceAudioSummary(ref.id, Math.max(ref.duration_sec || 0, probe.durationSec || 0), intervalSec);
+    const includeRows = !runInBackground && summary.audio_fingerprint_count <= 2000;
+    const audioFingerprints = includeRows ? db.getReferenceAudioFingerprints(ref.id) : [];
+
+    return res.status(runInBackground && result.status === 'EXTRACTING' ? 202 : 200).json({
+      success: true,
+      data: {
+        reference_id: ref.id,
+        audio_probe: probe,
+        extracted_segments_count: summary.audio_fingerprint_count,
+        newly_extracted_segments: result.newlyExtractedSegments,
+        expected_audio_segments: summary.expected_audio_segments,
+        audio_extracted_duration_sec: summary.audio_extracted_duration_sec,
+        audio_extraction_status: summary.audio_extraction_status,
+        audio_extraction_progress_pct: summary.audio_extraction_progress_pct,
+        audio_codec: summary.audio_codec || probe.audioCodec,
+        resumed_from_sec: result.resumedFromSec,
+        background: Boolean(result.background),
+        audio_fingerprints: audioFingerprints
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Reference audio extraction failed' });
+  }
+});
+
+router.get('/candidates/:id/audio-fingerprints', (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const cand = db.getCandidateById(req.params.id);
+    if (!cand) {
+      return res.status(404).json({ error: 'Candidate not found' });
+    }
+    const audioFingerprints = db.getCandidateAudioFingerprints(cand.id);
+    return res.json({
+      success: true,
+      data: {
+        candidate_id: cand.id,
+        count: audioFingerprints.length,
+        audio_fingerprints: audioFingerprints
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to retrieve candidate audio fingerprints' });
+  }
+});
+
+// -------------------------------------------------------------
+// Stage 5: Unified End-to-End Investigation Workflow
+// Domain discovery → Content discovery → Source inspection → Authorised media acquisition →
+// Video/audio extraction → Fingerprinting → Candidate matching → Evidence verification
+// -------------------------------------------------------------
+router.post('/workflow/investigate', async (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const {
+      target_reference_id,
+      referenceId,
+      keywords,
+      candidate_url,
+      candidateUrl,
+      revisit_domains,
+      verify_top_candidates_limit
+    } = req.body || {};
+
+    const refId = target_reference_id || referenceId;
+    const reference = refId ? db.getReferenceById(String(refId)) : db.getReferences()[0];
+    if (!reference) {
+      return res.status(404).json({ error: 'Target reference not found for unified workflow investigation' });
+    }
+
+    // 1. Domain & Content Discovery
+    const sweepJob = await DiscoveryEngine.executeDiscoverySweep({
+      jobName: `Unified Investigation: ${reference.title}`,
+      provider: 'SEARCH_CRAWLER',
+      targetReferenceId: reference.id,
+      queryKeywords: typeof keywords === 'string' && keywords.trim() ? keywords.trim() : reference.title,
+      presetMode: 'STANDARD'
+    });
+    const discoveredCandidates = db.getCandidates({ referenceId: reference.id });
+
+    // 2. Domain Intelligence Registry Revisit (if requested)
+    const revisitReports = [];
+    if (Array.isArray(revisit_domains) && revisit_domains.length > 0) {
+      for (const dom of revisit_domains.slice(0, 3)) {
+        const rep = await DomainIntelligenceEngine.revisitDomain(db, String(dom), {
+          targetReferenceId: reference.id
+        });
+        revisitReports.push(rep);
+      }
+    }
+
+    // 3. Optional Ad-hoc Candidate Inspection & Verification
+    const verifiedResults = [];
+    const adhocUrl = candidate_url || candidateUrl;
+    if (typeof adhocUrl === 'string' && adhocUrl.trim()) {
+      const { normalizedUrl, domain } = DiscoveryEngine.normalizeUrl(adhocUrl.trim());
+      const candId = `cand_wf_${Date.now()}`;
+      db.upsertCandidate({
+        id: candId,
+        reference_id: reference.id,
+        source_url: normalizedUrl,
+        domain,
+        discovered_title: `Workflow Candidate: ${domain}`,
+        discovery_provider: 'SEARCH_CRAWLER',
+        discovered_at: new Date().toISOString(),
+        pipeline_status: 'DISCOVERED',
+        reachability_code: 0,
+        reachability_latency_ms: 0,
+        media_type: 'UNKNOWN',
+        is_live_stream: normalizedUrl.includes('.m3u8'),
+        verification_logs: '[Unified Workflow] Candidate queued for end-to-end verification.'
+      });
+      const vRes = await VerifierEngine.verifyCandidate(candId, { targetReferenceId: reference.id });
+      verifiedResults.push(vRes);
+    }
+
+    // 4. Verify top candidates if requested
+    const topLimit = Math.min(5, Math.max(0, Number(verify_top_candidates_limit ?? 2)));
+    if (topLimit > 0) {
+      const topCands = discoveredCandidates.slice(0, topLimit);
+      for (const c of topCands) {
+        try {
+          const vRes = await VerifierEngine.verifyCandidate(c.id, { targetReferenceId: reference.id });
+          verifiedResults.push(vRes);
+        } catch {}
+      }
+    }
+
+    // 5. Sync Domain Intelligence Registry for reuse in future investigations
+    const syncedDomains = DomainIntelligenceEngine.syncRegistryFromDatabase(db);
+    const domainSummary = db.getDomainIntelligenceSummary();
+
+    return res.json({
+      success: true,
+      data: {
+        reference: {
+          id: reference.id,
+          title: reference.title,
+          fingerprint_count: reference.fingerprint_count,
+          audio_fingerprint_count: db.getReferenceAudioFingerprints(reference.id).length
+        },
+        discovery_job: sweepJob,
+        discovered_candidates_count: discoveredCandidates.length,
+        revisit_reports: revisitReports,
+        verified_candidates: verifiedResults,
+        domain_intelligence_summary: domainSummary,
+        domains_tracked: syncedDomains.length
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Unified investigation workflow failed' });
+  }
+});
+
+// -------------------------------------------------------------
+// Persistent Storage Health, Independent Backups & Migration
+// -------------------------------------------------------------
+
+router.get('/health/storage', async (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const mediaStorage = await gcsMediaStore.checkHealth();
+    const database = await postgresStore.checkHealth(db, mediaStorage);
+    const isHealthy = database.status === 'HEALTHY';
+    const statusCode = isHealthy ? 200 : 503;
+    return res.status(statusCode).json({
+      success: isHealthy,
+      data: {
+        database,
+        mediaStorage
+      }
+    });
+  } catch (err: any) {
+    return res.status(503).json({
+      success: false,
+      error: err.message || 'Storage health check failed'
+    });
+  }
+});
+
+router.post('/storage/backup', async (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const snapshot = postgresStore.buildPortableBackupSnapshot(db);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const fileName = `spectra_backup_${stamp}.json`;
+
+    if (!fs.existsSync(backupsDir)) {
+      fs.mkdirSync(backupsDir, { recursive: true });
+    }
+    const localPath = path.resolve(backupsDir, fileName);
+    if (!localPath.startsWith(backupsDir + path.sep)) {
+      return res.status(400).json({ error: 'Invalid backup output path' });
+    }
+    const serialized = JSON.stringify(snapshot, null, 2);
+    const tmpPath = `${localPath}.tmp`;
+    fs.writeFileSync(tmpPath, serialized, 'utf8');
+    fs.renameSync(tmpPath, localPath);
+
+    let gcsUri: string | undefined;
+    if (gcsMediaStore.isEnabled()) {
+      const uploaded = await gcsMediaStore.uploadBackupArchive(fileName, serialized);
+      gcsUri = uploaded?.gcsUri;
+    }
+
+    const includeSnapshot = req.query.download === '1' || req.body?.includeSnapshot === true;
+    return res.status(201).json({
+      success: true,
+      data: {
+        fileName,
+        createdAt: snapshot.createdAt,
+        sha256: snapshot.sha256,
+        counts: snapshot.counts,
+        localPath,
+        gcsUri: gcsUri || null,
+        snapshot: includeSnapshot ? snapshot : undefined
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to create portable backup snapshot' });
+  }
+});
+
+router.get('/storage/backups', async (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const localBackups: Array<{ name: string; sizeBytes: number; updatedAt: string }> = [];
+    if (fs.existsSync(backupsDir)) {
+      for (const entry of fs.readdirSync(backupsDir)) {
+        if (!entry.endsWith('.json')) continue;
+        const full = path.resolve(backupsDir, entry);
+        if (!full.startsWith(backupsDir + path.sep)) continue;
+        try {
+          const st = fs.statSync(full);
+          if (st.isFile()) {
+            localBackups.push({
+              name: entry,
+              sizeBytes: st.size,
+              updatedAt: st.mtime.toISOString()
+            });
+          }
+        } catch {}
+      }
+      localBackups.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    }
+
+    const gcsBackups = gcsMediaStore.isEnabled() ? await gcsMediaStore.listBackupArchives() : [];
+
+    return res.json({
+      success: true,
+      data: {
+        localBackups,
+        gcsBackups,
+        gcsEnabled: gcsMediaStore.isEnabled()
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to list backup archives' });
+  }
+});
+
+router.get('/storage/snapshot', async (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    let snapshot = postgresStore.buildPortableBackupSnapshot(db);
+
+    // Keep HTTP response comfortably under Cloud Run's 32 MB proxy cap by stripping
+    // secondary per-frame base64 thumbnail_data ONLY if the full snapshot exceeds 18 MB.
+    // Cover thumbnails (frame_index === 0) are always preserved, and remaining JPEGs
+    // regenerate automatically once the original video is restored from browser storage.
+    const MAX_INLINE_SNAPSHOT_BYTES = 18 * 1024 * 1024;
+    let serialized = JSON.stringify(snapshot);
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_INLINE_SNAPSHOT_BYTES && Array.isArray(snapshot.tables?.reference_fingerprints)) {
+      const compactTables: Record<string, any[]> = {
+        ...snapshot.tables,
+        reference_fingerprints: snapshot.tables.reference_fingerprints.map((fp: any) =>
+          Number(fp?.frame_index) === 0 ? fp : { ...fp, thumbnail_data: null }
+        )
+      };
+      const sha256 = crypto
+        .createHash('sha256')
+        .update(JSON.stringify(compactTables))
+        .digest('hex');
+      snapshot = {
+        ...snapshot,
+        tables: compactTables,
+        sha256
+      };
+      serialized = JSON.stringify(snapshot);
+    }
+
+    return res.json({
+      success: true,
+      data: snapshot
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err.message || 'Failed to build storage snapshot'
+    });
+  }
+});
+
+router.post('/storage/restore-backup', async (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const { snapshot: inlineSnapshot, backupFileName, source, overwriteExisting } = req.body || {};
+    let snapshot: PortableBackupSnapshot | null = null;
+
+    if (inlineSnapshot && typeof inlineSnapshot === 'object') {
+      snapshot = inlineSnapshot as PortableBackupSnapshot;
+    } else if (backupFileName && typeof backupFileName === 'string') {
+      const safeName = path.basename(backupFileName.trim());
+      if (!safeName || safeName !== backupFileName.trim() || !/^[a-zA-Z0-9._-]+\.json$/.test(safeName)) {
+        return res.status(400).json({ error: 'Invalid backupFileName' });
+      }
+      if (source === 'gcs') {
+        if (!gcsMediaStore.isEnabled()) {
+          return res.status(400).json({ error: 'GCS media storage is not configured (GCS_BUCKET_NAME unset).' });
+        }
+        const rawBuf = await gcsMediaStore.downloadBackupArchive(safeName);
+        if (!rawBuf) {
+          return res.status(404).json({ error: `GCS backup archive "${safeName}" not found.` });
+        }
+        snapshot = JSON.parse(rawBuf.toString('utf8')) as PortableBackupSnapshot;
+      } else {
+        const localPath = path.resolve(backupsDir, safeName);
+        if (!localPath.startsWith(backupsDir + path.sep) || !fs.existsSync(localPath)) {
+          return res.status(404).json({ error: `Local backup archive "${safeName}" not found.` });
+        }
+        snapshot = JSON.parse(fs.readFileSync(localPath, 'utf8')) as PortableBackupSnapshot;
+      }
+    } else {
+      return res.status(400).json({ error: 'Provide either a snapshot JSON payload or backupFileName.' });
+    }
+
+    const result = await postgresStore.restorePortableBackupSnapshot(db, snapshot, {
+      overwriteExisting: Boolean(overwriteExisting)
+    });
+
+    try {
+      db.auditAndRepairReferenceFrameImages();
+    } catch {}
+
+    try {
+      db.syncUserReferencesJournal();
+    } catch {}
+
+    return res.json({
+      success: true,
+      data: result
+    });
+  } catch (err: any) {
+    const isIntegrityErr = /invalid backup|sha-256|mismatch/i.test(String(err?.message || ''));
+    return res.status(isIntegrityErr ? 400 : 500).json({
+      success: false,
+      error: err.message || 'Failed to restore backup snapshot'
+    });
+  }
+});
+
+router.post('/storage/restore-backup-chunk', chunkUpload.single('chunk') as any, async (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  const uploadedFile = (req as any).file as Express.Multer.File | undefined;
+  let stagingDirForCleanup: string | null = null;
+
+  try {
+    const uploadId = String(req.body?.uploadId || '').trim();
+    const chunkIndex = Number.parseInt(String(req.body?.chunkIndex ?? ''), 10);
+    const totalChunks = Number.parseInt(String(req.body?.totalChunks ?? ''), 10);
+    const overwriteExisting = String(req.body?.overwriteExisting || 'false') === 'true';
+
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(uploadId)) {
+      return res.status(400).json({ error: 'Invalid uploadId for snapshot restore' });
+    }
+    if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 200) {
+      return res.status(400).json({ error: 'Invalid totalChunks for snapshot restore' });
+    }
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
+      return res.status(400).json({ error: 'Invalid chunkIndex for snapshot restore' });
+    }
+    if (!uploadedFile || !uploadedFile.path) {
+      return res.status(400).json({ error: 'Missing snapshot chunk payload' });
+    }
+
+    const sessionDir = path.resolve(chunksStagingDir, `snapshot_${uploadId}`);
+    if (!sessionDir.startsWith(chunksStagingDir + path.sep)) {
+      return res.status(400).json({ error: 'Invalid snapshot staging directory' });
+    }
+    if (!fs.existsSync(sessionDir)) {
+      fs.mkdirSync(sessionDir, { recursive: true });
+    }
+
+    const chunkDest = path.resolve(sessionDir, `part_${String(chunkIndex).padStart(5, '0')}`);
+    if (!chunkDest.startsWith(sessionDir + path.sep)) {
+      return res.status(400).json({ error: 'Invalid snapshot chunk destination' });
+    }
+    fs.renameSync(uploadedFile.path, chunkDest);
+
+    const existingParts = fs.readdirSync(sessionDir).filter(name => /^part_\d{5}$/.test(name)).sort();
+    if (existingParts.length < totalChunks) {
+      return res.json({
+        success: true,
+        data: { completed: false, receivedChunks: existingParts.length, totalChunks }
+      });
+    }
+
+    stagingDirForCleanup = sessionDir;
+    const buffers: Buffer[] = [];
+    for (let i = 0; i < totalChunks; i++) {
+      const partPath = path.resolve(sessionDir, `part_${String(i).padStart(5, '0')}`);
+      if (!partPath.startsWith(sessionDir + path.sep) || !fs.existsSync(partPath)) {
+        return res.status(400).json({ error: `Missing snapshot chunk ${i}` });
+      }
+      buffers.push(fs.readFileSync(partPath));
+    }
+
+    const snapshot = JSON.parse(Buffer.concat(buffers).toString('utf8')) as PortableBackupSnapshot;
+    const result = await postgresStore.restorePortableBackupSnapshot(db, snapshot, { overwriteExisting });
+
+    try {
+      db.auditAndRepairReferenceFrameImages();
+    } catch {}
+    try {
+      db.syncUserReferencesJournal();
+    } catch {}
+
+    return res.json({
+      success: true,
+      data: {
+        completed: true,
+        ...result
+      }
+    });
+  } catch (err: any) {
+    const isIntegrityErr = /invalid backup|sha-256|mismatch|unexpected token|json/i.test(String(err?.message || ''));
+    return res.status(isIntegrityErr ? 400 : 500).json({
+      success: false,
+      error: err.message || 'Failed to restore chunked backup snapshot'
+    });
+  } finally {
+    if (uploadedFile?.path && fs.existsSync(uploadedFile.path)) {
+      try { fs.unlinkSync(uploadedFile.path); } catch {}
+    }
+    if (stagingDirForCleanup && fs.existsSync(stagingDirForCleanup)) {
+      try { fs.rmSync(stagingDirForCleanup, { recursive: true, force: true }); } catch {}
+    }
+  }
+});
+
+router.post('/references/:id/restore-media-chunk', chunkUpload.single('chunk') as any, async (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  const uploadedFile = (req as any).file as Express.Multer.File | undefined;
+  let stagingDirForCleanup: string | null = null;
+
+  try {
+    const refId = String(req.params.id || '').trim();
+    const existingRef = db.getReferenceById(refId);
+    if (!existingRef) {
+      return res.status(404).json({ error: `Reference "${refId}" not found` });
+    }
+
+    const uploadId = String(req.body?.uploadId || '').trim();
+    const chunkIndex = Number.parseInt(String(req.body?.chunkIndex ?? ''), 10);
+    const totalChunks = Number.parseInt(String(req.body?.totalChunks ?? ''), 10);
+    const rawFileName = String(req.body?.fileName || `${refId}.mp4`).trim();
+
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(uploadId)) {
+      return res.status(400).json({ error: 'Invalid uploadId for media restore' });
+    }
+    if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 500) {
+      return res.status(400).json({ error: 'Invalid totalChunks for media restore' });
+    }
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
+      return res.status(400).json({ error: 'Invalid chunkIndex for media restore' });
+    }
+    if (!uploadedFile || !uploadedFile.path) {
+      return res.status(400).json({ error: 'Missing media chunk payload' });
+    }
+
+    const allowedExts = new Set(['.mp4', '.mkv', '.mov', '.webm', '.avi', '.ts', '.m4v']);
+    const baseName = path.basename(rawFileName).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const ext = path.extname(baseName).toLowerCase();
+    const safeFileName = allowedExts.has(ext) ? baseName : `${baseName.replace(/\.[^.]+$/, '') || refId}.mp4`;
+
+    const sessionDir = path.resolve(chunksStagingDir, `media_${uploadId}`);
+    if (!sessionDir.startsWith(chunksStagingDir + path.sep)) {
+      return res.status(400).json({ error: 'Invalid media staging directory' });
+    }
+    if (!fs.existsSync(sessionDir)) {
+      fs.mkdirSync(sessionDir, { recursive: true });
+    }
+
+    const chunkDest = path.resolve(sessionDir, `part_${String(chunkIndex).padStart(5, '0')}`);
+    if (!chunkDest.startsWith(sessionDir + path.sep)) {
+      return res.status(400).json({ error: 'Invalid media chunk destination' });
+    }
+    fs.renameSync(uploadedFile.path, chunkDest);
+
+    const existingParts = fs.readdirSync(sessionDir).filter(name => /^part_\d{5}$/.test(name)).sort();
+    if (existingParts.length < totalChunks) {
+      return res.json({
+        success: true,
+        data: { completed: false, receivedChunks: existingParts.length, totalChunks }
+      });
+    }
+
+    stagingDirForCleanup = sessionDir;
+
+    // Preserve the original filename referenced by the DB when possible so /uploads/... URLs remain stable
+    const preferredBaseName = existingRef.file_path
+      ? path.basename(existingRef.file_path).replace(/[^a-zA-Z0-9._-]/g, '_')
+      : '';
+    const finalFileName =
+      preferredBaseName && allowedExts.has(path.extname(preferredBaseName).toLowerCase())
+        ? preferredBaseName
+        : `${refId}-${safeFileName}`;
+    const finalPath = path.resolve(uploadsDir, finalFileName);
+    if (!finalPath.startsWith(uploadsDir + path.sep)) {
+      return res.status(400).json({ error: 'Invalid final media output path' });
+    }
+
+    const tmpFinalPath = `${finalPath}.restoring_${Date.now()}`;
+    const writeStream = fs.createWriteStream(tmpFinalPath);
+    await new Promise<void>((resolve, reject) => {
+      writeStream.on('error', reject);
+      writeStream.on('finish', () => resolve());
+      (async () => {
+        try {
+          for (let i = 0; i < totalChunks; i++) {
+            const partPath = path.resolve(sessionDir, `part_${String(i).padStart(5, '0')}`);
+            if (!partPath.startsWith(sessionDir + path.sep) || !fs.existsSync(partPath)) {
+              throw new Error(`Missing media chunk ${i}`);
+            }
+            const chunkBuf = fs.readFileSync(partPath);
+            if (!writeStream.write(chunkBuf)) {
+              await new Promise<void>(r => writeStream.once('drain', r));
+            }
+          }
+          writeStream.end();
+        } catch (streamErr) {
+          writeStream.destroy(streamErr as Error);
+        }
+      })();
+    });
+
+    fs.renameSync(tmpFinalPath, finalPath);
+    db.updateReferenceFilePath(existingRef.id, finalPath);
+
+    try {
+      db.auditAndRepairReferenceFrameImages(existingRef.id);
+    } catch {}
+
+    try {
+      const fps = db.getReferenceFingerprints(existingRef.id);
+      await syncReferenceAssetsToGcs(existingRef.id, finalPath, fps);
+    } catch {}
+
+    // Resume incomplete audio extraction quietly in background if audio wasn't finished before container reset
+    const refreshedRef = db.getReferenceById(existingRef.id);
+    if (
+      refreshedRef &&
+      refreshedRef.audio_extraction_status !== 'COMPLETE' &&
+      refreshedRef.audio_extraction_status !== 'NO_AUDIO_STREAM'
+    ) {
+      void AudioPipeline.ensureReferenceAudioExtracted(existingRef.id, {
+        awaitCompletion: false,
+        sourceMediaPath: finalPath
+      }).catch(() => {});
+    }
+
+    return res.json({
+      success: true,
+      data: {
+        completed: true,
+        referenceId: existingRef.id,
+        filePath: finalPath,
+        reference: db.getReferenceById(existingRef.id)
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err.message || 'Failed to restore reference media file'
+    });
+  } finally {
+    if (uploadedFile?.path && fs.existsSync(uploadedFile.path)) {
+      try { fs.unlinkSync(uploadedFile.path); } catch {}
+    }
+    if (stagingDirForCleanup && fs.existsSync(stagingDirForCleanup)) {
+      try { fs.rmSync(stagingDirForCleanup, { recursive: true, force: true }); } catch {}
+    }
+  }
+});
+
+router.post('/storage/migrate-sqlite-to-postgres', async (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const result = await postgresStore.migrateLocalSqliteToPostgres(db);
+    return res.status(result.verified ? 200 : 500).json({
+      success: result.verified,
+      data: result
+    });
+  } catch (err: any) {
+    return res.status(503).json({
+      success: false,
+      error: err.message || 'SQLite to PostgreSQL migration failed'
+    });
   }
 });
 

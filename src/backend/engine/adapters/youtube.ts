@@ -34,11 +34,42 @@ export class YouTubeAdapter implements SourceAdapter {
   }
 
   /**
-   * Queries real YouTube search results for the given query and extracts genuine video listings.
+   * Selects up to maxQueries (3–5) relevant, deduplicated queries prioritizing clean queries first.
+   */
+  public static selectDiscoveryQueries(
+    primaryQuery: string,
+    keywordCombinations?: string[],
+    maxQueries: number = 4
+  ): string[] {
+    const rawList: string[] = [];
+    if (Array.isArray(keywordCombinations) && keywordCombinations.length > 0) {
+      for (const q of keywordCombinations) {
+        if (typeof q === 'string' && q.trim()) rawList.push(q.trim());
+      }
+    }
+    if (primaryQuery.trim()) {
+      rawList.push(primaryQuery.trim());
+    }
+
+    const deduped: string[] = [];
+    const seenNorm = new Set<string>();
+    for (const q of rawList) {
+      const normalized = q.toLowerCase().replace(/\s+/g, ' ').trim();
+      if (!normalized || seenNorm.has(normalized)) continue;
+      seenNorm.add(normalized);
+      deduped.push(q.replace(/\s+/g, ' ').trim());
+      if (deduped.length >= maxQueries) break;
+    }
+    return deduped;
+  }
+
+  /**
+   * Queries real YouTube search results across the top 3–5 relevant, deduplicated query variations
+   * and extracts genuine video listings.
    */
   public async discover(
     query: string,
-    options: { maxResults?: number; page?: number; referenceTitle?: string } = {}
+    options: { maxResults?: number; page?: number; referenceTitle?: string; keywordCombinations?: string[] } = {}
   ): Promise<DiscoveredItem[]> {
     const limit = options.maxResults || 8;
     const cleanQuery = query.trim();
@@ -49,159 +80,163 @@ export class YouTubeAdapter implements SourceAdapter {
         sourceCategory: this.sourceCategory,
         status: 'NO_RESULTS',
         candidatesFound: 0,
-        message: 'Empty search query provided to YouTube adapter.'
+        message: 'Empty search query provided to YouTube adapter.',
+        executedQueries: []
       };
       return [];
     }
 
+    const maxQueries = limit >= 20 ? 5 : 4;
+    const queriesToRun = YouTubeAdapter.selectDiscoveryQueries(
+      cleanQuery,
+      options.keywordCombinations,
+      maxQueries
+    );
+
     const results: DiscoveredItem[] = [];
-    const seenVideoIds = new Set<string>();
+    const rawCandidatesById = new Map<string, DiscoveredItem>();
+    const executedQueries: string[] = [];
+    let hadNetworkError = false;
+    let lastErrorMessage = '';
 
-    try {
-      const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(cleanQuery)}&hl=en`;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
+    for (const qStr of queriesToRun) {
+      // Ensure we run at least 3 distinct queries when available before early-stopping on full quota
+      if (executedQueries.length >= 3 && rawCandidatesById.size >= limit * 2) break;
+      executedQueries.push(qStr);
 
-      const res = await fetch(searchUrl, {
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-          'Accept-Language': 'en-US,en;q=0.9'
+      try {
+        const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(qStr)}&hl=en`;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+
+        const res = await fetch(searchUrl, {
+          signal: controller.signal,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+            'Accept-Language': 'en-US,en;q=0.9'
+          }
+        });
+        clearTimeout(timer);
+
+        if (!res.ok) {
+          hadNetworkError = true;
+          lastErrorMessage = `HTTP ${res.status}`;
+          continue;
         }
-      });
-      clearTimeout(timer);
 
-      if (!res.ok) {
-        this.lastDiagnostic = {
-          adapterId: this.id,
-          adapterName: this.name,
-          sourceCategory: this.sourceCategory,
-          status: 'NETWORK_ERROR',
-          candidatesFound: 0,
-          message: `YouTube search endpoint returned HTTP ${res.status}.`
-        };
-        return [];
-      }
+        const html = await res.text();
+        const match = html.match(/var ytInitialData\s*=\s*(\{.*?\});<\/script>/s);
+        if (!match) {
+          continue;
+        }
 
-      const html = await res.text();
-      const match = html.match(/var ytInitialData\s*=\s*(\{.*?\});<\/script>/s);
+        const data = JSON.parse(match[1]);
+        const contents =
+          data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
 
-      if (!match) {
-        this.lastDiagnostic = {
-          adapterId: this.id,
-          adapterName: this.name,
-          sourceCategory: this.sourceCategory,
-          status: 'NO_RESULTS',
-          candidatesFound: 0,
-          message: 'YouTube search response did not contain parseable ytInitialData payload.'
-        };
-        return [];
-      }
+        for (const section of contents) {
+          const items = section?.itemSectionRenderer?.contents || [];
+          for (const item of items) {
+            const vr = item?.videoRenderer;
+            if (!vr || !vr.videoId || typeof vr.videoId !== 'string') continue;
 
-      const data = JSON.parse(match[1]);
-      const contents =
-        data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+            const videoId = vr.videoId.trim();
+            if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) continue;
 
-      const rawCandidates: DiscoveredItem[] = [];
-
-      for (const section of contents) {
-        const items = section?.itemSectionRenderer?.contents || [];
-        for (const item of items) {
-          const vr = item?.videoRenderer;
-          if (!vr || !vr.videoId || typeof vr.videoId !== 'string') continue;
-
-          const videoId = vr.videoId.trim();
-          if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId) || seenVideoIds.has(videoId)) continue;
-
-          const rawTitle = (vr.title?.runs || []).map((r: any) => r.text || '').join('').trim();
-          if (!rawTitle) continue;
-
-          const channelName =
-            vr.ownerText?.runs?.[0]?.text ||
-            vr.longBylineText?.runs?.[0]?.text ||
-            'YouTube Channel';
-
-          const snippetText = (
-            vr.detailedMetadataSnippets?.[0]?.snippetText?.runs ||
-            vr.descriptionSnippet?.runs ||
-            []
-          )
-            .map((r: any) => r.text || '')
-            .join(' ')
-            .trim();
-
-          const isLive = Boolean(
-            (vr.badges || []).some((b: any) =>
-              String(b?.metadataBadgeRenderer?.style || '').includes('LIVE') ||
-              String(b?.metadataBadgeRenderer?.label || '').toUpperCase().includes('LIVE')
-            ) ||
-            vr.thumbnailOverlays?.some((o: any) =>
-              o?.thumbnailOverlayTimeStatusRenderer?.style === 'LIVE'
-            )
-          );
-
-          const candidateWatchUrl = `https://www.youtube.com/watch?v=${videoId}`;
-          const genericCheck = CandidateResearchEngine.isGenericPlatformTestVideo(
-            `${rawTitle} ${candidateWatchUrl}`,
-            options.referenceTitle || cleanQuery
-          );
-          if (genericCheck.isGenericTest) continue;
-
-          const relevance = YouTubeAdapter.computeRelevanceScore(
-            `${rawTitle} ${snippetText}`,
-            cleanQuery,
-            options.referenceTitle
-          );
-          // Require plausible relevance to the complete target (filter out unrelated shows)
-          if (relevance < 0.25) continue;
-
-          seenVideoIds.add(videoId);
-          rawCandidates.push({
-            url: candidateWatchUrl,
-            title: rawTitle,
-            platform: 'YouTube',
-            sourceCategory: 'YOUTUBE',
-            assetKind: 'DISCOVERED_PAGE',
-            suggestedType: 'HTML_PLAYER',
-            domain: 'youtube.com',
-            isLive,
-            relevanceScore: relevance,
-            metadata: {
-              videoId,
-              channelName,
-              descriptionSnippet: snippetText || undefined,
-              thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-              searchQuery: cleanQuery,
-              relevanceScore: relevance
+            const existing = rawCandidatesById.get(videoId);
+            if (existing) {
+              existing.matchedKeywords = Array.from(new Set([...(existing.matchedKeywords || []), qStr]));
+              continue;
             }
-          });
+
+            const rawTitle = (vr.title?.runs || []).map((r: any) => r.text || '').join('').trim();
+            if (!rawTitle) continue;
+
+            const channelName =
+              vr.ownerText?.runs?.[0]?.text ||
+              vr.longBylineText?.runs?.[0]?.text ||
+              'YouTube Channel';
+
+            const snippetText = (
+              vr.detailedMetadataSnippets?.[0]?.snippetText?.runs ||
+              vr.descriptionSnippet?.runs ||
+              []
+            )
+              .map((r: any) => r.text || '')
+              .join(' ')
+              .trim();
+
+            const isLive = Boolean(
+              (vr.badges || []).some((b: any) =>
+                String(b?.metadataBadgeRenderer?.style || '').includes('LIVE') ||
+                String(b?.metadataBadgeRenderer?.label || '').toUpperCase().includes('LIVE')
+              ) ||
+              vr.thumbnailOverlays?.some((o: any) =>
+                o?.thumbnailOverlayTimeStatusRenderer?.style === 'LIVE'
+              )
+            );
+
+            const candidateWatchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+            const genericCheck = CandidateResearchEngine.isGenericPlatformTestVideo(
+              `${rawTitle} ${candidateWatchUrl}`,
+              options.referenceTitle || cleanQuery
+            );
+            if (genericCheck.isGenericTest) continue;
+
+            const relevance = YouTubeAdapter.computeRelevanceScore(
+              `${rawTitle} ${snippetText}`,
+              qStr,
+              options.referenceTitle || cleanQuery
+            );
+            // Require plausible relevance to the complete target (filter out unrelated shows)
+            if (relevance < 0.25) continue;
+
+            rawCandidatesById.set(videoId, {
+              url: candidateWatchUrl,
+              title: rawTitle,
+              platform: 'YouTube',
+              sourceCategory: 'YOUTUBE',
+              assetKind: 'DISCOVERED_PAGE',
+              suggestedType: 'HTML_PLAYER',
+              domain: 'youtube.com',
+              isLive,
+              matchedKeywords: [qStr],
+              relevanceScore: relevance,
+              metadata: {
+                videoId,
+                channelName,
+                descriptionSnippet: snippetText || undefined,
+                thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+                searchQuery: qStr,
+                relevanceScore: relevance
+              }
+            });
+          }
         }
+      } catch (err: any) {
+        hadNetworkError = true;
+        lastErrorMessage = err.message || 'Network error';
       }
-
-      rawCandidates.sort((a, b) => (b.relevanceScore ?? 0) - (a.relevanceScore ?? 0));
-      results.push(...rawCandidates.slice(0, limit));
-
-      this.lastDiagnostic = {
-        adapterId: this.id,
-        adapterName: this.name,
-        sourceCategory: this.sourceCategory,
-        status: results.length > 0 ? 'LIVE_OK' : 'NO_RESULTS',
-        candidatesFound: results.length,
-        message:
-          results.length > 0
-            ? `YouTube live search returned ${results.length} relevant public video candidate(s).`
-            : `YouTube live search completed but found 0 videos matching "${cleanQuery}".`
-      };
-    } catch (err: any) {
-      this.lastDiagnostic = {
-        adapterId: this.id,
-        adapterName: this.name,
-        sourceCategory: this.sourceCategory,
-        status: 'NETWORK_ERROR',
-        candidatesFound: 0,
-        message: `YouTube search failed: ${err.message}`
-      };
     }
+
+    const rawCandidates = Array.from(rawCandidatesById.values());
+    rawCandidates.sort((a, b) => (b.relevanceScore ?? 0) - (a.relevanceScore ?? 0));
+    results.push(...rawCandidates.slice(0, limit));
+
+    this.lastDiagnostic = {
+      adapterId: this.id,
+      adapterName: this.name,
+      sourceCategory: this.sourceCategory,
+      status: results.length > 0 ? 'LIVE_OK' : (hadNetworkError ? 'NETWORK_ERROR' : 'NO_RESULTS'),
+      candidatesFound: results.length,
+      executedQueries,
+      message:
+        results.length > 0
+          ? `YouTube live search executed ${executedQueries.length} query variation(s) and returned ${results.length} relevant public video candidate(s).`
+          : hadNetworkError
+          ? `YouTube search failed across ${executedQueries.length} query variation(s): ${lastErrorMessage}`
+          : `YouTube live search executed ${executedQueries.length} query variation(s) and found 0 videos matching "${cleanQuery}".`
+    };
 
     return results;
   }

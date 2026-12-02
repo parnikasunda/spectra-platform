@@ -22,9 +22,16 @@ import {
   ReferenceItem
 } from '../types.js';
 
+export type RelevancePriorityTier =
+  | 'TIER_1_HIGH_PRIORITY_REUPLOAD'
+  | 'TIER_2_RELEVANT_UNCERTAIN'
+  | 'TIER_3_RELATED_CONTENT'
+  | 'TIER_4_IRRELEVANT_CONFLICTING';
+
 export interface ReferenceTargetIdentity {
   referenceId?: string;
   contentType: 'EPISODIC' | 'MOVIE' | 'LIVE_SPORTS' | 'MUSIC_VIDEO' | 'GENERAL';
+  assetType?: string;
   rawTitle: string;
   primaryTitle: string;
   normalizedPrimaryTitle: string;
@@ -93,7 +100,7 @@ const SPORTS_TEAMS_DICTIONARY: Array<{ canonical: string; aliases: string[] }> =
   { canonical: 'Real Madrid', aliases: ['real madrid', 'rma'] },
   { canonical: 'Barcelona', aliases: ['barcelona', 'barca'] },
   { canonical: 'Manchester City', aliases: ['manchester city', 'man city', 'mci'] },
-  { canonical: 'Liverpool', aliases: ['liverpool', 'liv', 'lfc'] },
+  { canonical: 'Liverpool', aliases: ['liverpool', 'lfc', 'liverpool fc'] },
   { canonical: 'Manchester United', aliases: ['manchester united', 'man utd', 'mun'] },
   { canonical: 'Chelsea', aliases: ['chelsea', 'che'] }
 ];
@@ -396,24 +403,32 @@ export class CandidateResearchEngine {
     const fixtureOrFormat = this.detectSportsFixture(combinedMetadataText);
     const competition = this.detectCompetition(combinedMetadataText);
 
-    // 3. Check Release Year
-    const releaseYear = this.extractReleaseYear(`${rawTitle} ${refObj.season_episode_info || ''}`);
+    // 3. Check Release / Event Year
+    let releaseYear = this.extractReleaseYear(`${rawTitle} ${refObj.season_episode_info || ''} ${refObj.notes || ''}`);
+    if (!releaseYear && (refObj as any).created_at && (refObj.asset_type === 'LIVE_SPORTS' || /\b(vs\.?|t20i?|odi|test)\b/i.test(rawTitle))) {
+      releaseYear = this.extractReleaseYear(String((refObj as any).created_at));
+    }
 
-    // 4. Split title on —, –, |, or : to identify Artist — Track or Series : Episode Title
-    const titleParts = rawTitle
+    // 4. Strip leading broadcast status prefixes (e.g. "LIVE:", "WATCH:", "BREAKING:") before splitting on —, –, |, or :
+    const rawTitleWithoutStatusPrefix = rawTitle
+      .replace(/^(?:🔴\s*)?(?:live(?:\s+stream|\s+now|\s+broadcast)?|breaking|watch(?:\s+live)?|stream|official|exclusive|replay|highlights|full\s+match)\s*:\s*/i, '')
+      .trim();
+
+    const GENERIC_STATUS_PART_WORDS = new Set([
+      'live', 'watch', 'stream', 'streaming', 'official', 'exclusive', 'replay', 'highlights', 'breaking', 'video', 'broadcast'
+    ]);
+
+    const titleParts = (rawTitleWithoutStatusPrefix || rawTitle)
       .split(/\s*(?:—|–|\||:)\s*|\s+-\s+/)
       .map(s => this.cleanWorkTitlePhrase(s))
-      .filter(Boolean);
+      .filter(s => Boolean(s) && !GENERIC_STATUS_PART_WORDS.has(s.toLowerCase()));
 
-    const isMusicHint =
+    const isCommercialOrTrailerAsset =
+      refObj.asset_type === 'COMMERCIAL' || refObj.asset_type === 'TRAILER';
+
+    const hasExplicitMusicHint =
       /music\s+video|official\s+audio|vevo|records|song|single/i.test(combinedMetadataText) ||
-      (refObj.asset_type as string) === 'MUSIC_VIDEO' ||
-      (titleParts.length === 2 &&
-        !se.seasonNumber &&
-        !se.episodeNumber &&
-        participants.length === 0 &&
-        refObj.asset_type !== 'LIVE_SPORTS' &&
-        !/\b(season|episode|feature|release|movie|vs)\b/i.test(rawTitle));
+      (refObj.asset_type as string) === 'MUSIC_VIDEO';
 
     const isSportsHint =
       refObj.asset_type === 'LIVE_SPORTS' ||
@@ -426,6 +441,18 @@ export class CandidateResearchEngine {
       se.seasonNumber !== undefined ||
       se.episodeNumber !== undefined;
 
+    const isMusicHint =
+      !isCommercialOrTrailerAsset &&
+      (hasExplicitMusicHint ||
+        (titleParts.length === 2 &&
+          !se.seasonNumber &&
+          !se.episodeNumber &&
+          participants.length === 0 &&
+          !releaseYear &&
+          !rawTitle.includes(':') &&
+          refObj.asset_type !== 'LIVE_SPORTS' &&
+          !/\b(season|episode|feature|release|movie|film|trailer|commercial|vs)\b/i.test(rawTitle)));
+
     let contentType: ReferenceTargetIdentity['contentType'] = 'GENERAL';
     if (isSportsHint) {
       contentType = 'LIVE_SPORTS';
@@ -433,12 +460,39 @@ export class CandidateResearchEngine {
       contentType = 'EPISODIC';
     } else if (isMusicHint) {
       contentType = 'MUSIC_VIDEO';
-    } else if (refObj.asset_type === 'VOD_FEATURE' || /\b(movie|feature|film)\b/i.test(combinedMetadataText) || releaseYear) {
+    } else if (
+      !isCommercialOrTrailerAsset &&
+      (refObj.asset_type === 'VOD_FEATURE' || /\b(movie|feature|film)\b/i.test(combinedMetadataText) || releaseYear)
+    ) {
       contentType = 'MOVIE';
     }
 
-    let primaryTitle = this.cleanWorkTitlePhrase(titleParts[0] || rawTitle) || rawTitle;
-    let subTitleOrEpisodeTitle: string | undefined = titleParts.length > 1 ? titleParts.slice(1).join(' ') : undefined;
+    const stripReleaseYearTag = (value: string): string =>
+      value
+        .replace(/[\[(]\s*(?:19[7-9]\d|20[0-2]\d)\s*[\])]/g, ' ')
+        .replace(/\(\s*(?:19[7-9]\d|20[0-2]\d)\b/g, ' ')
+        .replace(/\s+/g, ' ')
+        .replace(/^[-–—:|()[\]\s]+|[-–—:|()[\]\s]+$/g, '')
+        .trim();
+
+    let primaryTitle = this.cleanWorkTitlePhrase(titleParts[0] || rawTitleWithoutStatusPrefix || rawTitle) || rawTitle;
+    if (contentType === 'MOVIE') {
+      // Preserve colon-subtitled movie titles (e.g. "Dune: Part Two (2024)") instead of truncating at ':'
+      const movieBase = stripReleaseYearTag(this.cleanWorkTitlePhrase(rawTitleWithoutStatusPrefix || rawTitle));
+      if (movieBase) primaryTitle = movieBase;
+    } else if (contentType === 'GENERAL' && isCommercialOrTrailerAsset) {
+      const assetBase = stripReleaseYearTag(this.cleanWorkTitlePhrase(rawTitleWithoutStatusPrefix || rawTitle));
+      if (assetBase) primaryTitle = assetBase;
+    }
+    if (contentType === 'LIVE_SPORTS' && participants.length >= 2 && GENERIC_STATUS_PART_WORDS.has(primaryTitle.toLowerCase())) {
+      primaryTitle = `${participants.join(' vs ')}${fixtureOrFormat ? ` ${fixtureOrFormat}` : ''}`;
+    }
+    let subTitleOrEpisodeTitle: string | undefined =
+      contentType === 'MOVIE' || isCommercialOrTrailerAsset
+        ? undefined
+        : titleParts.length > 1
+        ? titleParts.slice(1).join(' ')
+        : undefined;
     let artistOrCreator: string | undefined;
     let trackTitle: string | undefined;
 
@@ -516,6 +570,7 @@ export class CandidateResearchEngine {
     return {
       referenceId: refObj.id,
       contentType,
+      assetType: refObj.asset_type,
       rawTitle,
       primaryTitle,
       normalizedPrimaryTitle: primaryTitle.toLowerCase(),
@@ -591,8 +646,13 @@ export class CandidateResearchEngine {
     const queries: string[] = [];
     const base = target.primaryTitle || target.rawTitle || effectiveUserKeywords || '';
 
+    // Determine canonical base phrase used when appending quality/format modifiers
+    // so music videos NEVER drop the track title and episodic/sports retain key identifiers.
+    let modifierBase = base;
+
     if (target.contentType === 'EPISODIC') {
       if (target.episodeCode) {
+        modifierBase = `${base} ${target.episodeCode}`;
         queries.push(`${base} ${target.episodeCode}`);
         if (target.subTitleOrEpisodeTitle) {
           queries.push(`${base} ${target.episodeCode} ${target.subTitleOrEpisodeTitle}`);
@@ -609,18 +669,24 @@ export class CandidateResearchEngine {
       }
       queries.push(base);
     } else if (target.contentType === 'MUSIC_VIDEO') {
-      const artist = target.artistOrCreator || base;
-      const track = target.trackTitle || target.subTitleOrEpisodeTitle || '';
+      const artist = (target.artistOrCreator || base).trim();
+      const track = (target.trackTitle || target.subTitleOrEpisodeTitle || '').trim();
       if (track) {
+        modifierBase = `${artist} ${track}`.trim();
         queries.push(`${artist} ${track}`);
-        queries.push(`${artist} - ${track} Official Music Video`);
+        queries.push(`${artist} ${track} official music video`);
+        queries.push(`${artist} ${track} full video`);
+        queries.push(`${artist} ${track} lyrics`);
         queries.push(`${artist} ${track} HD`);
       } else {
+        modifierBase = target.rawTitle.replace(/[()[\]—–|]+/g, ' ').replace(/\s+/g, ' ').trim() || base;
+        queries.push(modifierBase);
         queries.push(target.rawTitle);
       }
     } else if (target.contentType === 'LIVE_SPORTS') {
       if (target.participants.length >= 2) {
         const matchup = `${target.participants[0]} vs ${target.participants[1]}`;
+        modifierBase = target.fixtureOrFormat ? `${matchup} ${target.fixtureOrFormat}` : matchup;
         if (target.fixtureOrFormat) {
           queries.push(`${matchup} ${target.fixtureOrFormat}`);
           queries.push(`${matchup} ${target.fixtureOrFormat} live stream`);
@@ -633,6 +699,7 @@ export class CandidateResearchEngine {
       queries.push(target.rawTitle);
     } else if (target.contentType === 'MOVIE') {
       if (target.releaseYear) {
+        modifierBase = `${base} ${target.releaseYear}`;
         queries.push(`${base} ${target.releaseYear}`);
         queries.push(`${base} ${target.releaseYear} full movie`);
         queries.push(`${base} ${target.releaseYear} 1080p`);
@@ -644,15 +711,47 @@ export class CandidateResearchEngine {
       if (base !== target.rawTitle) queries.push(base);
     }
 
+    // Include raw user keywords cleanly; for MUSIC_VIDEO keep the clean artist+track query first
+    // so downstream search engines aren't over-constrained by dashes/parentheses on query #1.
     if (effectiveUserKeywords && effectiveUserKeywords.trim()) {
-      queries.unshift(effectiveUserKeywords.trim());
+      const trimmedUserKw = effectiveUserKeywords.trim();
+      if (target.contentType === 'MUSIC_VIDEO' && queries.length > 0) {
+        queries.push(trimmedUserKw);
+      } else {
+        queries.unshift(trimmedUserKw);
+      }
     }
+
+    // Filter custom modifiers by content type so irrelevant modifiers (e.g. FULL MATCH / S01E01
+    // for a music video, or SEASON/EPISODE for live sports) are not appended blindly.
+    const allowedModifiersByType: Record<ReferenceTargetIdentity['contentType'], Set<string>> = {
+      MUSIC_VIDEO: new Set(['HD', '1080P', '4K', '2160P', 'OFFICIAL VIDEO', 'LYRICS', 'AUDIO', 'FULL VIDEO', 'REUPLOAD', 'MV']),
+      LIVE_SPORTS: new Set(['LIVE', 'LIVE STREAM', 'FULL MATCH', 'HD', '1080P', '4K', '2160P', 'HIGHLIGHTS', 'REPLAY']),
+      EPISODIC: new Set(['S01E01', 'SEASON', 'EPISODE', 'WEB-DL', 'WEBRIP', '1080P', 'HD', '4K', '2160P']),
+      MOVIE: new Set(['FULL MOVIE', '1080P', '4K', '2160P', 'WEB-DL', 'WEBRIP', 'HD']),
+      GENERAL: new Set(['HD', '1080P', '4K', '2160P', 'WEB-DL', 'WEBRIP', 'FULL MOVIE', 'LIVE', 'LIVE STREAM'])
+    };
+    const allowedSet = allowedModifiersByType[target.contentType] || allowedModifiersByType.GENERAL;
 
     if (effectiveCustomVariations && effectiveCustomVariations.length > 0) {
       for (const v of effectiveCustomVariations) {
-        if (!v) continue;
-        const mod = v === 'S01E01' && target.episodeCode ? target.episodeCode : v;
-        queries.push(`${base} ${mod}`);
+        if (!v || !v.trim()) continue;
+        const vUpper = v.trim().toUpperCase();
+        // Allow content-compatible standard modifiers or explicit user-entered custom modifiers not in the irrelevant buckets
+        const isKnownStandardMod = [
+          'HD', '1080P', '4K', '2160P', 'WEB-DL', 'WEBRIP',
+          'LIVE', 'LIVE STREAM', 'FULL MATCH', 'FULL MOVIE',
+          'SEASON', 'EPISODE', 'S01E01'
+        ].includes(vUpper);
+        if (isKnownStandardMod && !allowedSet.has(vUpper)) continue;
+
+        const mod = vUpper === 'S01E01' && target.episodeCode ? target.episodeCode : v.trim();
+        // Avoid duplicating episodeCode if modifierBase already contains it
+        const baseForMod =
+          target.contentType === 'EPISODIC' && target.episodeCode && (mod === target.episodeCode || vUpper === 'SEASON' || vUpper === 'EPISODE')
+            ? base
+            : modifierBase;
+        queries.push(`${baseForMod} ${mod}`);
       }
     }
 
@@ -811,6 +910,306 @@ export class CandidateResearchEngine {
   }
 
   /**
+   * Matches an artist or track title phrase against candidate title/URL text with
+   * punctuation- and spacing-normalization (e.g. "Taylor-Swift" ≈ "Taylor Swift",
+   * "PatientZero" ≈ "Patient Zero", "Taylor_Swift" ≈ "Taylor Swift", "Patient.Zero" ≈ "Patient Zero").
+   * Guards against short substring false positives by requiring token boundaries for short phrases
+   * and restricting space-collapsed matching to multi-word phrases.
+   */
+  private static matchesNormalizedPhrase(haystack: string, phrase: string): boolean {
+    if (!haystack || !phrase) return false;
+    const normalizeSeparators = (value: string): string =>
+      value
+        .toLowerCase()
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^\p{L}\p{N}]+/gu, ' ')
+        .trim();
+
+    const normalizeNoApostrophes = (value: string): string =>
+      value
+        .toLowerCase()
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/['’‘`]/g, '')
+        .replace(/[^\p{L}\p{N}]+/gu, ' ')
+        .trim();
+
+    const normPhrase = normalizeSeparators(phrase);
+    if (normPhrase.length < 2) return false;
+
+    const normHaystack = normalizeSeparators(haystack);
+    if (!normHaystack) return false;
+
+    const paddedHaystack = ` ${normHaystack} `;
+    if (normPhrase.length < 4) {
+      if (paddedHaystack.includes(` ${normPhrase} `)) return true;
+    } else if (normHaystack.includes(normPhrase)) {
+      return true;
+    }
+
+    // Apostrophe-folded check (e.g. "Don't Start Now" <-> "Dont Start Now")
+    const noAposPhrase = normalizeNoApostrophes(phrase);
+    if (noAposPhrase && noAposPhrase !== normPhrase) {
+      const noAposHaystack = normalizeNoApostrophes(haystack);
+      if (noAposPhrase.length < 4) {
+        if (` ${noAposHaystack} `.includes(` ${noAposPhrase} `)) return true;
+      } else if (noAposHaystack.includes(noAposPhrase)) {
+        return true;
+      }
+    }
+
+    // Space-collapsed matching for multi-word phrases (e.g. "PatientZero", "TaylorSwift")
+    const phraseTokens = normPhrase.split(' ').filter(Boolean);
+    if (phraseTokens.length >= 2) {
+      const compactPhrase = phraseTokens.join('');
+      if (compactPhrase.length >= 4 && paddedHaystack.includes(` ${compactPhrase} `)) {
+        return true;
+      }
+      if (compactPhrase.length >= 6) {
+        const compactHaystack = normHaystack.replace(/\s+/g, '');
+        if (compactHaystack.includes(compactPhrase)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  /**
+   * Maps a research relevance score and identity relationship onto the universal
+   * Four-Tier Prioritisation Architecture:
+   * - TIER 1 (0.78–0.99): High-Priority Potential Reuploads
+   * - TIER 2 (0.52–0.77): Relevant / Uncertain (remains eligible for forensic verification)
+   * - TIER 3 (0.28–0.51): Related Content (demoted, not automatically deleted)
+   * - TIER 4 (0.01–0.27): Irrelevant / Conflicting
+   */
+  public static classifyPriorityTier(
+    score: number,
+    relationship?: IdentityRelationship
+  ): RelevancePriorityTier {
+    if (
+      relationship === 'UNRELATED_CONTENT' ||
+      relationship === 'DIFFERENT_EPISODE_OR_ITEM' ||
+      score < 0.28
+    ) {
+      return 'TIER_4_IRRELEVANT_CONFLICTING';
+    }
+    if (score >= 0.78) {
+      return 'TIER_1_HIGH_PRIORITY_REUPLOAD';
+    }
+    if (score >= 0.52) {
+      return 'TIER_2_RELEVANT_UNCERTAIN';
+    }
+    return 'TIER_3_RELATED_CONTENT';
+  }
+
+  /**
+   * Extracts a normalized movie sequel/part index (e.g. "Part Two" -> 2, "Part 1" -> 1)
+   * to prevent different installments of a franchise from receiving exact-target scores.
+   */
+  private static extractSequelPartNumber(text: string): number | undefined {
+    if (!text) return undefined;
+    const wordMap: Record<string, number> = {
+      one: 1, i: 1, two: 2, ii: 2, three: 3, iii: 3, four: 4, iv: 4, five: 5, v: 5
+    };
+    const m = text.match(/\b(?:part|chapter|vol(?:ume)?\.?)\s+(1|2|3|4|5|one|two|three|four|five|i|ii|iii|iv|v)\b/i);
+    if (!m || !m[1]) return undefined;
+    const raw = m[1].toLowerCase();
+    return wordMap[raw] ?? parseInt(raw, 10);
+  }
+
+  /**
+   * Applies duration as a soft signal only (never a rigid cutoff).
+   * Close duration boosts confidence slightly; shortened, partial, or looped durations
+   * apply a bounded soft adjustment without pushing potentially genuine copies below minFloor.
+   */
+  private static applySoftDurationSignal(params: {
+    score: number;
+    candDurationSec?: number | null;
+    refDurationSec?: number | null;
+    supportingEvidence: string[];
+    missingMetadata: string[];
+    minFloor: number;
+    maxCap?: number;
+  }): number {
+    const { candDurationSec, refDurationSec, supportingEvidence, missingMetadata, minFloor, maxCap = 0.99 } = params;
+    let next = params.score;
+    if (!candDurationSec || !refDurationSec || candDurationSec <= 0 || refDurationSec < 30) {
+      return next;
+    }
+    const ratio = candDurationSec / refDurationSec;
+    if (ratio >= 0.75 && ratio <= 1.25) {
+      supportingEvidence.push(
+        `Duration (${Math.round(candDurationSec)}s) closely aligns with reference master (${Math.round(refDurationSec)}s).`
+      );
+      next = Math.min(maxCap, next + 0.02);
+    } else if (candDurationSec < 30 && refDurationSec >= 120) {
+      missingMetadata.push(
+        `Short duration (${Math.round(candDurationSec)}s vs ${Math.round(refDurationSec)}s reference); may be a preview or clipped excerpt.`
+      );
+      next = Math.max(minFloor, next - 0.08);
+    } else if (ratio < 0.75) {
+      missingMetadata.push(
+        `Shortened/partial duration (${Math.round(candDurationSec)}s vs ${Math.round(refDurationSec)}s reference); retained for forensic verification.`
+      );
+      next = Math.max(minFloor, next - 0.04);
+    } else if (ratio > 2.5) {
+      missingMetadata.push(
+        `Extended/looped duration (${Math.round(candDurationSec)}s vs ${Math.round(refDurationSec)}s reference); retained for forensic verification.`
+      );
+      next = Math.max(minFloor, next - 0.06);
+    }
+    return next;
+  }
+
+  /**
+   * Shared, content-agnostic signal extraction used by each content-type evaluation branch
+   * to distinguish direct reuploads, altered/partial copies, and derivative/editorial content.
+   */
+  private static extractSharedContentSignals(params: {
+    candTitleRaw: string;
+    titleAndUrlText: string;
+    urlSignals: string;
+    targetRawTitle: string;
+    candidate: Partial<CandidateItem>;
+  }) {
+    const { candTitleRaw, titleAndUrlText, urlSignals, targetRawTitle, candidate } = params;
+
+    const hasDirectVideoAsset = Boolean(
+      (candidate.media_url && /\.(mp4|m3u8|webm|mkv|mov|mpd)(\?|$)/i.test(candidate.media_url)) ||
+        candidate.candidate_classification === 'VERIFIED_VIDEO_ASSET' ||
+        candidate.candidate_classification === 'VIDEO_ASSET'
+    );
+
+    const hasQualityOrReuploadTag =
+      /\b(4k|2160p|1080p|720p|60\s*fps|60fps|hd|uhd|remaster(?:ed)?|upscaled?|reupload|re-upload|mirror|full\s+video|full\s+movie|full\s+episode|full\s+match|full\s+game|full\s+replay|complete\s+episode|uncut|unblocked|direct\s+stream|web[-_ ]?dl|webrip|bluray|blu-ray|bdrip|hdrip|hdtv|high\s+definition|director'?s?\s+cut|extended\s+edition|expanded\s+edition)\b/i.test(
+        candTitleRaw
+      );
+
+    const hasSubtitleOrTranslationTag =
+      /\b(sub\s*(?:esp(?:añol|anol)?|eng|en|pt|fr|de|it|tr|ar|id|vi|th|ru|jp|kr|zh)|subtitulad[oa]|subtitled|subtitles|español|espanol|traducid[oa]|tradução|traducao|terjemahan|lirik|dubbed|doblado|vf|vostfr|multi[- ]?audio|dual[- ]?audio|eng\s*sub)\b/i.test(
+        candTitleRaw
+      ) || /한글자막|자막|가사해석|中文字幕|中文歌詞|字幕|日本語字幕|歌詞|перевод|озвучка/i.test(candTitleRaw);
+
+    // Piracy-evasion & partial/altered copy cues (Tier 2 — must remain eligible for forensic verification)
+    const hasAlteredOrPartialCopyTag =
+      /\b(mirrored|mirror\s+flip|flipped|cropped|resized|pitched|pitch\s+shifted|cut\s+version|short\s+version|shortened|edited\s+version|part\s*\d+|pt\.?\s*\d+|\(clean\)|\[clean\]|clean\s+version|1\s*hour|one\s*hour|loop)\b/i.test(
+        candTitleRaw
+      );
+
+    // Music-specific audio/lyric variants that can still contain master audio/video (Tier 2, never auto-rejected)
+    const hasMusicLyricOrAudioVariantTag =
+      /\b(lyrics?|lyric\s+video|lirik|slowed|reverb|sped\s*up|speed\s*up|nightcore|8d\s+audio|bass\s+boosted|remix|mashup|audio\s+only|karaoke|rewind)\b/i.test(
+        candTitleRaw
+      ) || /中文歌詞|歌詞/i.test(candTitleRaw);
+
+    const hasExplicitOfficialVideoCue =
+      /\b(official\s+music\s+video|official\s+video|video\s+oficial|music\s+video)\b/i.test(candTitleRaw) ||
+      /(?:^|[\s[\](|/-])mv(?:$|[\s[\])|/-]|中文字幕|한글)/i.test(candTitleRaw);
+
+    // Music-specific derivative performances & tutorials (Tier 3 unless instrument is in target title)
+    const instrumentMatch = candTitleRaw.match(
+      /\b(piano|guitar|violin|ukulele|cello|saxophone|flute|drum|drums|acoustic)\b/i
+    );
+    const hasUnmatchedInstrumentCue = Boolean(
+      instrumentMatch &&
+        !new RegExp(`\\b${instrumentMatch[1]}\\b`, 'i').test(targetRawTitle) &&
+        !hasExplicitOfficialVideoCue
+    );
+
+    const hasMusicDerivativePerformanceTag =
+      (hasUnmatchedInstrumentCue ||
+        (/\b(cover|chords|tabs|playthrough|tutorial|how\s+to\s+play|lesson|fingerstyle|instrumental|parody|spoof|acapella|a\s+cappella)\b/i.test(
+          candTitleRaw
+        ) &&
+          !/\b(cover|instrumental|parody)\b/i.test(targetRawTitle))) &&
+      !/\b(official\s+music\s+video|official\s+video|video\s+oficial)\b/i.test(candTitleRaw);
+
+    // Universal commentary / reaction / review / listicle / editorial / gossip cues (Tier 3)
+    const hasReactionReviewBreakdownTag =
+      /\b(reaction|reacts?\s+to|reacting\s+to|review|reviews|recap|explained|ending\s+explained|breakdown|analysis|episode\s+discussion|discussion|commentary|easter\s+eggs?|things\s+you\s+missed|top\s+\d+|listicle|pitch\s+meeting|theory|theories|podcast|interview|cast\s+interview|press\s+tour|bloopers|gag\s+reel|outtakes)\b/i.test(
+        candTitleRaw
+      );
+
+    const hasBehindTheScenesTag = /\b(behind\s+the\s+scenes|making\s+of)\b/i.test(candTitleRaw);
+    const hasBundledPrimaryVideoWithBonus =
+      hasBehindTheScenesTag &&
+      (/\b(official\s+video|official\s+music\s+video|full\s+movie|full\s+episode|expanded\s+edition|extended\s+edition)\b/i.test(
+        candTitleRaw
+      ) ||
+        /\b(1080p|2160p|4k)\b/i.test(candTitleRaw));
+
+    const hasEditorialNewsHeadlineTag =
+      /\b(surprises?\s+with|sings?\s+about|drops?\s+new\s+single|unveils?|announces?|loved\s+being|visited\b.*\bset|left\b.*\bblown\s+away|everything\s+we\s+know|what\s+we\s+know|at\s+(?:the\s+)?vmas?|award\s+show|red\s+carpet|talks?\s+about|opens?\s+up\s+about|reveals?\s+(?:meaning|secrets|details))\b/i.test(
+        candTitleRaw
+      ) ||
+      /\b(dévoile|devoile|lança|lanca|anticipa|prepara|das\s+wissen\s+wir|nouveau\s+titre|novo\s+single|nuovo\s+singolo|nuevo\s+sencillo|estrena|adelanto|avance)\b/i.test(
+        candTitleRaw
+      );
+
+    // Trailers / Teasers / Previews / Promos (Tier 3 unless target itself is a TRAILER/COMMERCIAL)
+    const hasPromoOrTrailerTag =
+      /\b(trailer|teaser|preview|promo|promotional|sneak\s+peek|first\s+look)\b/i.test(candTitleRaw);
+
+    // Clip / scene / compilation cues
+    const hasClipOrCompilationTag =
+      /\b(funny\s+moments|best\s+moments|best\s+scenes|compilation|montage|fan\s+edit|deleted\s+scenes?|clip|shorts|tiktok|reels)\b/i.test(
+        candTitleRaw
+      );
+
+    // Live sports domain signals
+    const hasSportsPreviewOrAnalysisTag =
+      /\b(match\s+preview|pre[- ]?match|post[- ]?match|match\s+analysis|tactical\s+analysis|press\s+conference|match\s+prediction|dream11|fantasy\s+tips|playing\s+11|line[- ]?up|team\s+news|injury\s+update|post[- ]?game|pre[- ]?game)\b/i.test(
+        candTitleRaw
+      );
+
+    const hasSportsCommentaryOrWatchAlongTag =
+      /\b(watch\s*along|fan\s*chat|commentary\s+only|audio\s+commentary|live\s+commentary|radio\s+commentary|cric\s*talks|score\s+update|live\s+score\s+update)\b/i.test(
+        candTitleRaw
+      ) || (/\bcommentary\b/i.test(candTitleRaw) && !/\b(full\s+match|full\s+game|live\s+stream|replay|broadcast|hd\s+stream)\b/i.test(candTitleRaw));
+
+    const hasSportsHighlightsOnlyTag =
+      /\b(highlights|extended\s+highlights|mini\s+match|best\s+of|goals\s+and\s+highlights|key\s+moments|short\s+replay|condensed\s+game)\b/i.test(
+        candTitleRaw
+      ) && !/\b(full\s+match|full\s+game|full\s+replay|live\s+stream)\b/i.test(candTitleRaw);
+
+    const hasSportsAltFeedOrPartialTag =
+      /\b(delayed\s+broadcast|alt(?:ernate)?\s+feed|multi[- ]?lang|(?:hindi|spanish|arabic|french|tamil|telugu)\s+(?:commentary|feed|audio)|partial\s+match|1st\s+innings|2nd\s+innings|first\s+half|second\s+half|mirrored|cropped|flipped)\b/i.test(
+        candTitleRaw
+      );
+
+    const hasSportsLiveOrFullBroadcastTag =
+      Boolean(candidate.is_live_stream) ||
+      /\b(live\s+stream|live\s+match|live\s+broadcast|full\s+match|full\s+game|full\s+replay|watch\s+live|hd\s+stream|mirror|broadcast)\b/i.test(
+        candTitleRaw
+      ) ||
+      /\.m3u8\b/i.test(urlSignals);
+
+    return {
+      hasDirectVideoAsset,
+      hasQualityOrReuploadTag,
+      hasSubtitleOrTranslationTag,
+      hasAlteredOrPartialCopyTag,
+      hasMusicLyricOrAudioVariantTag,
+      hasExplicitOfficialVideoCue,
+      hasMusicDerivativePerformanceTag,
+      hasReactionReviewBreakdownTag,
+      hasBehindTheScenesTag,
+      hasBundledPrimaryVideoWithBonus,
+      hasEditorialNewsHeadlineTag,
+      hasPromoOrTrailerTag,
+      hasClipOrCompilationTag,
+      hasSportsPreviewOrAnalysisTag,
+      hasSportsCommentaryOrWatchAlongTag,
+      hasSportsHighlightsOnlyTag,
+      hasSportsAltFeedOrPartialTag,
+      hasSportsLiveOrFullBroadcastTag
+    };
+  }
+
+  /**
    * Evaluates a candidate against the complete registered reference target,
    * extracting its detected content identity, supporting evidence, contradictory evidence,
    * missing metadata, research relevance score, and ranking explanation.
@@ -854,12 +1253,13 @@ export class CandidateResearchEngine {
       ''
     ).trim();
 
+    // Exclude candidate.referring_page from scoring signals (search query URLs/labels must never
+    // inflate candidate identity or relevance; referring_page is preserved in corroboratingSources).
     const urlSignals = [
       candidate.source_url,
       candidate.final_url,
       candidate.media_url,
       candidate.original_url,
-      candidate.referring_page,
       webpageMetadata?.canonicalUrl
     ]
       .filter((v): v is string => Boolean(v && v.trim()))
@@ -875,6 +1275,18 @@ export class CandidateResearchEngine {
     ]
       .filter(Boolean)
       .join(' ');
+
+    const descriptionText = (webpageMetadata?.description || params.pageDescription || '').trim();
+    const channelOrUploaderText = [
+      params.structuredMetadata?.author,
+      params.structuredMetadata?.channelName,
+      params.structuredMetadata?.uploader,
+      (candidate as any).uploader,
+      (candidate as any).channel
+    ]
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .join(' ');
+    const supportingMetadataText = [descriptionText, channelOrUploaderText].filter(Boolean).join(' ');
 
     const candLower = fullCandidateText.toLowerCase();
     const titleAndUrlText = `${candTitleRaw} ${candidate.discovered_title || ''} ${urlSignals.replace(/[-_/]/g, ' ')}`;
@@ -895,13 +1307,25 @@ export class CandidateResearchEngine {
     const candTeams = this.detectTeams(titleAndUrlText);
     const candFixture = this.detectSportsFixture(titleAndUrlText);
     const candCompetition = this.detectCompetition(titleAndUrlText);
-    const candYear = webpageMetadata?.jsonLdReleaseYear || this.extractReleaseYear(candTitleRaw);
+    const candYear =
+      webpageMetadata?.jsonLdReleaseYear ||
+      this.extractReleaseYear(candTitleRaw) ||
+      this.extractReleaseYear(candidate.discovered_title || '') ||
+      this.extractReleaseYear(urlSignals);
     const isGenericClip = GENERIC_CLIP_OR_NOISE_PATTERNS.some(rx => rx.test(candTitleRaw));
+    const isSportsTextArticleOrScorecard =
+      /\b(live-score|live-cricket-score(?:s|card)?|scorecard|when-and-where-to-watch|when-where-how-to-watch|where-to-watch|live-streaming-info|check-easy-ways-to-watch)\b/i.test(
+        titleAndUrlText
+      ) ||
+      /\b(sports\.ndtv\.com|cricbuzz\.com|espncricinfo\.com|outlookindia\.com|newsx\.com|india\.com\/sports|sportstar\.thehindu\.com)\b/i.test(
+        urlSignals
+      );
     const isArticleOrImage =
       candidate.candidate_classification === 'ARTICLE' ||
       candidate.candidate_classification === 'IMAGE' ||
       candidate.asset_kind === 'ARTICLE' ||
-      candidate.asset_kind === 'IMAGE';
+      candidate.asset_kind === 'IMAGE' ||
+      isSportsTextArticleOrScorecard;
 
     const candSplitParts = candTitleRaw
       .split(/\s*(?:—|–|\||:)\s*|\s+-\s+/)
@@ -1012,18 +1436,30 @@ export class CandidateResearchEngine {
     const exactPrimaryPhraseInTitleOrUrl =
       normalizedTargetPhrase.length >= 3 &&
       (titleAndUrlLower.includes(normalizedTargetPhrase) ||
-        titleAndUrlLower.replace(/[-_.]/g, ' ').includes(normalizedTargetPhrase));
+        titleAndUrlLower.replace(/[-_.]/g, ' ').includes(normalizedTargetPhrase) ||
+        this.matchesNormalizedPhrase(titleAndUrlText, target.primaryTitle));
 
     const matchedCoreTokens = target.coreTitleTokens.filter(t => hasWord(titleAndUrlLower, t));
     const coreTokenRatio =
       target.coreTitleTokens.length > 0 ? matchedCoreTokens.length / target.coreTitleTokens.length : 0;
 
-    // A primary work match requires either the exact primary title phrase OR all core tokens (for 2-word titles like "Modern Family")
+    // A primary work match requires either the normalized primary title phrase OR all core tokens (for multi-word titles)
     const matchesPrimaryWork =
       exactPrimaryPhraseInTitleOrUrl ||
       (target.coreTitleTokens.length >= 2 ? coreTokenRatio >= 0.99 : coreTokenRatio >= 0.75);
 
     const partialPrimaryOverlap = !matchesPrimaryWork && coreTokenRatio >= 0.5;
+
+    const sharedSignals = this.extractSharedContentSignals({
+      candTitleRaw,
+      titleAndUrlText,
+      urlSignals,
+      targetRawTitle: target.rawTitle,
+      candidate
+    });
+
+    const isReferenceTrailer = target.assetType === 'TRAILER' || /\btrailer\b/i.test(target.rawTitle);
+    const isReferenceCommercial = target.assetType === 'COMMERCIAL';
 
     let identityRelationship: IdentityRelationship = 'UNRELATED_CONTENT';
     let score = 0.05;
@@ -1034,7 +1470,11 @@ export class CandidateResearchEngine {
     );
 
     // ------------------------------------------------------------------
-    // Content-Type-Specific Identity Evaluation
+    // Content-Type-Specific Four-Tier Identity & Relevance Evaluation
+    // TIER 1 (0.78–0.99): High-Priority Potential Reuploads
+    // TIER 2 (0.52–0.77): Relevant / Uncertain (eligible for forensic verification)
+    // TIER 3 (0.28–0.51): Related Content (demoted, not deleted)
+    // TIER 4 (0.01–0.27): Irrelevant / Conflicting
     // ------------------------------------------------------------------
     if (genericTestCheck.isGenericTest) {
       identityRelationship = 'UNRELATED_CONTENT';
@@ -1048,9 +1488,40 @@ export class CandidateResearchEngine {
       score = 0.34;
       missingMetadata.push('Candidate URL/stream does not expose a descriptive program title or episode identifier.');
     } else if (target.contentType === 'EPISODIC') {
-      // 1. Evaluate Series Title
+      // 1. Evaluate Series Title (with punctuation/spacing normalization + supporting description fallback)
+      const hasTargetSE = target.seasonNumber !== undefined && target.episodeNumber !== undefined;
+      const hasCandSE = candSE.seasonNumber !== undefined || candSE.episodeNumber !== undefined;
+      const seasonMatches = hasTargetSE && candSE.seasonNumber === target.seasonNumber;
+      const episodeMatches = hasTargetSE && candSE.episodeNumber === target.episodeNumber;
+
+      const matchesEpisodeSubtitle =
+        Boolean(target.subTitleOrEpisodeTitle && target.subTitleOrEpisodeTitle.length >= 4) &&
+        (hasWord(titleAndUrlLower, target.normalizedSubTitle!) ||
+          this.matchesNormalizedPhrase(titleAndUrlText, target.subTitleOrEpisodeTitle!));
+
+      const supportingConfirmsSeries =
+        Boolean(supportingMetadataText) &&
+        this.matchesNormalizedPhrase(supportingMetadataText, target.primaryTitle);
+      const supportingSE = supportingMetadataText ? this.extractSeasonEpisode(supportingMetadataText) : {};
+      const supportingConfirmsExactSE =
+        hasTargetSE &&
+        supportingSE.seasonNumber === target.seasonNumber &&
+        supportingSE.episodeNumber === target.episodeNumber;
+
+      const isEpisodicDerivativeOrPromo =
+        (sharedSignals.hasPromoOrTrailerTag && !isReferenceTrailer) ||
+        sharedSignals.hasReactionReviewBreakdownTag ||
+        (sharedSignals.hasBehindTheScenesTag && !sharedSignals.hasBundledPrimaryVideoWithBonus);
+
+      const isEpisodicAlteredOrPartial =
+        sharedSignals.hasAlteredOrPartialCopyTag || sharedSignals.hasClipOrCompilationTag;
+
       if (matchesPrimaryWork) {
         supportingEvidence.push(`Matches target series title "${target.primaryTitle}".`);
+      } else if (supportingConfirmsSeries && ((seasonMatches && episodeMatches) || matchesEpisodeSubtitle)) {
+        supportingEvidence.push(
+          `Candidate title abbreviates/omits series title, but episode identifier and supporting description/channel corroborate "${target.primaryTitle}".`
+        );
       } else if (partialPrimaryOverlap) {
         contradictoryEvidence.push(
           `Partial keyword overlap (${matchedCoreTokens.join(', ')}) without matching the complete series title "${target.primaryTitle}".`
@@ -1061,52 +1532,77 @@ export class CandidateResearchEngine {
         );
       }
 
-      // 2. Evaluate Season & Episode Numbers + Episode Title
-      const hasTargetSE = target.seasonNumber !== undefined && target.episodeNumber !== undefined;
-      const hasCandSE = candSE.seasonNumber !== undefined || candSE.episodeNumber !== undefined;
-
-      const matchesEpisodeSubtitle =
-        Boolean(target.normalizedSubTitle && target.normalizedSubTitle.length >= 4) &&
-        hasWord(titleAndUrlLower, target.normalizedSubTitle!);
-
       if (!matchesPrimaryWork) {
-        // Different show altogether (even if it happens to be S01E01 of another show!)
-        identityRelationship = 'UNRELATED_CONTENT';
-        score = partialPrimaryOverlap ? 0.12 : 0.04;
-        if (candSE.episodeCode && candSE.episodeCode === target.episodeCode) {
-          contradictoryEvidence.push(
-            `Candidate shares episode code ${candSE.episodeCode} but belongs to a different series ("${detectedWorkTitle || candTitleRaw}").`
-          );
+        if (supportingConfirmsSeries && ((seasonMatches && episodeMatches) || matchesEpisodeSubtitle) && !isEpisodicDerivativeOrPromo) {
+          // Tier 2 false-negative protection: abbreviated/translated series title with exact episode cue + supporting metadata
+          identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+          score = seasonMatches && episodeMatches ? 0.66 : 0.58;
+          missingMetadata.push(`Full series title "${target.primaryTitle}" not explicitly present in candidate title.`);
+        } else {
+          // Tier 4: Different show altogether (even if it shares S01E01!)
+          identityRelationship = 'UNRELATED_CONTENT';
+          score = partialPrimaryOverlap ? 0.12 : 0.04;
+          if (candSE.episodeCode && candSE.episodeCode === target.episodeCode) {
+            contradictoryEvidence.push(
+              `Candidate shares episode code ${candSE.episodeCode} but belongs to a different series ("${detectedWorkTitle || candTitleRaw}").`
+            );
+          }
         }
       } else if (hasTargetSE) {
-        const seasonMatches = candSE.seasonNumber === target.seasonNumber;
-        const episodeMatches = candSE.episodeNumber === target.episodeNumber;
-
         if (seasonMatches && episodeMatches) {
-          // Exact Series + Exact Season + Exact Episode!
-          identityRelationship = 'EXACT_TARGET_MATCH';
-          score = 0.90;
           supportingEvidence.push(
             `Matches exact target season and episode: ${target.episodeCode} (Season ${target.seasonNumber}, Episode ${target.episodeNumber}).`
           );
-          if (/\/season-0*\d+\/episode-0*\d+/i.test(urlSignals) || /s0*\d+e0*\d+/i.test(urlSignals)) {
-            supportingEvidence.push('URL path / media filename independently corroborates the target season and episode.');
-            score += 0.04;
-          }
-          if (matchesEpisodeSubtitle) {
-            supportingEvidence.push(`Matches episode title "${target.subTitleOrEpisodeTitle}".`);
-            score += 0.03;
-          }
-          if (candidate.media_url || candidate.candidate_classification === 'VERIFIED_VIDEO_ASSET' || candidate.candidate_classification === 'VIDEO_ASSET') {
-            supportingEvidence.push('Candidate exposes a direct or downloadable video asset reference.');
-            score += 0.02;
-          }
-          if (isGenericClip) {
-            contradictoryEvidence.push('Candidate title indicates a short clip, promo, or commentary rather than a full episode.');
-            score -= 0.12;
+          if (isEpisodicDerivativeOrPromo) {
+            // Tier 3: Trailer, promo, recap, review, reaction, or episode discussion
+            identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+            score = sharedSignals.hasPromoOrTrailerTag ? 0.44 : 0.40;
+            contradictoryEvidence.push(
+              'Candidate is a trailer, promo, recap, review, reaction, or discussion rather than the full episode.'
+            );
+          } else if (isEpisodicAlteredOrPartial) {
+            // Tier 2: Partial, cut, mirrored, cropped, or edited episode copy (eligible for forensic verification)
+            identityRelationship = 'EXACT_TARGET_MATCH';
+            score = 0.70;
+            if (matchesEpisodeSubtitle) {
+              supportingEvidence.push(`Matches episode title "${target.subTitleOrEpisodeTitle}".`);
+              score += 0.03;
+            }
+            if (sharedSignals.hasDirectVideoAsset) {
+              score += 0.02;
+            }
+            missingMetadata.push('Candidate appears to be a partial, altered, mirrored, or edited episode copy; prioritized in Tier 2 for forensic verification.');
+            score = Math.min(0.77, score);
+          } else {
+            // Tier 1: Exact full episode copy (including different resolutions, subtitled, dubbed, mirrors)
+            identityRelationship = 'EXACT_TARGET_MATCH';
+            score = 0.90;
+            if (/\/season-0*\d+\/episode-0*\d+/i.test(urlSignals) || /s0*\d+e0*\d+/i.test(urlSignals)) {
+              supportingEvidence.push('URL path / media filename independently corroborates the target season and episode.');
+              score += 0.04;
+            }
+            if (matchesEpisodeSubtitle) {
+              supportingEvidence.push(`Matches episode title "${target.subTitleOrEpisodeTitle}".`);
+              score += 0.03;
+            }
+            if (sharedSignals.hasDirectVideoAsset) {
+              supportingEvidence.push('Candidate exposes a direct or downloadable video asset reference.');
+              score += 0.02;
+            }
+            if (sharedSignals.hasSubtitleOrTranslationTag) {
+              supportingEvidence.push('Subtitled or localized episode reupload indicator detected.');
+            }
+            score = this.applySoftDurationSignal({
+              score,
+              candDurationSec: candidate.media_duration_sec,
+              refDurationSec: reference?.duration_sec,
+              supportingEvidence,
+              missingMetadata,
+              minFloor: 0.68
+            });
           }
         } else if (hasCandSE && (!seasonMatches || !episodeMatches)) {
-          // Contradictory Season or Episode of the same series!
+          // Tier 4: Contradictory Season or Episode of the same series
           identityRelationship = 'DIFFERENT_EPISODE_OR_ITEM';
           score = 0.22;
           const observedCode =
@@ -1115,71 +1611,219 @@ export class CandidateResearchEngine {
           contradictoryEvidence.push(
             `Candidate identifies ${observedCode}, which contradicts the registered target episode ${target.episodeCode} (Season ${target.seasonNumber}, Episode ${target.episodeNumber}).`
           );
-        } else if (matchesEpisodeSubtitle && !isGenericClip) {
-          // Matches series + exact episode title (e.g. "Modern Family - Pilot") without numeric S01E01 tag
-          identityRelationship = 'EXACT_TARGET_MATCH';
-          score = 0.84;
+        } else if (matchesEpisodeSubtitle && !isEpisodicDerivativeOrPromo) {
           supportingEvidence.push(
             `Matches series "${target.primaryTitle}" and episode title "${target.subTitleOrEpisodeTitle}".`
           );
           missingMetadata.push(`Numeric season/episode code (${target.episodeCode}) not explicitly stated in title.`);
-        } else {
-          // Generic series mention without episode specificity (e.g. "Modern Family Funny Moments" or series index page)
+          if (isEpisodicAlteredOrPartial) {
+            // Tier 2: Altered/partial episode matched by series + episode title
+            identityRelationship = 'EXACT_TARGET_MATCH';
+            score = 0.68;
+          } else {
+            // Tier 1: Series + exact episode title without numeric S/E tag
+            identityRelationship = 'EXACT_TARGET_MATCH';
+            score = 0.84;
+            if (sharedSignals.hasQualityOrReuploadTag || sharedSignals.hasDirectVideoAsset) {
+              score += 0.03;
+            }
+          }
+        } else if (supportingConfirmsExactSE && !isEpisodicDerivativeOrPromo) {
+          // Tier 2: Series matched in title, exact S/E corroborated by supporting description/JSON-LD
           identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
-          score = isGenericClip ? 0.44 : 0.54;
+          score = 0.64;
+          supportingEvidence.push(
+            `Supporting description/metadata corroborates target episode ${target.episodeCode}.`
+          );
+          missingMetadata.push(`Episode code (${target.episodeCode}) omitted from candidate title.`);
+        } else {
+          // Series match without episode specificity
+          identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
           missingMetadata.push(
             `Candidate mentions series "${target.primaryTitle}" generally but does not specify target episode ${target.episodeCode}.`
           );
-          if (isGenericClip) {
+          if (isEpisodicDerivativeOrPromo || sharedSignals.hasClipOrCompilationTag || isGenericClip) {
+            // Tier 3: Generic series clips, funny moments, trailers, reviews, compilations
+            score = 0.44;
             contradictoryEvidence.push(
-              'Candidate appears to be a generic series clip, interview, or compilation rather than the target episode.'
+              'Candidate appears to be a generic series clip, trailer, recap, or compilation rather than the target episode.'
             );
+          } else if (sharedSignals.hasQualityOrReuploadTag || sharedSignals.hasSubtitleOrTranslationTag || sharedSignals.hasAlteredOrPartialCopyTag) {
+            // Tier 2: Series reupload missing episode code (false-negative protection)
+            score = 0.58;
+            supportingEvidence.push('Candidate includes full-episode/reupload/subtitled indicators despite missing season/episode code.');
+          } else {
+            // Tier 2 low: Generic series index/video page retained for inspection
+            score = 0.54;
           }
         }
       } else {
         // Target is episodic without a specific S/E number
-        identityRelationship = isGenericClip ? 'TARGET_SERIES_OR_ARTIST_GENERIC' : 'EXACT_TARGET_MATCH';
-        score = isGenericClip ? 0.52 : 0.82;
-      }
-    } else if (target.contentType === 'MUSIC_VIDEO') {
-      const artist = (target.artistOrCreator || target.primaryTitle).toLowerCase();
-      const track = (target.trackTitle || target.subTitleOrEpisodeTitle || '').toLowerCase();
-      const hasArtist = artist.length >= 2 && titleAndUrlLower.includes(artist);
-      const hasTrack = track.length >= 2 && titleAndUrlLower.includes(track);
-
-      if (hasArtist && hasTrack) {
-        supportingEvidence.push(`Matches artist "${target.artistOrCreator || target.primaryTitle}" and track "${target.trackTitle || target.subTitleOrEpisodeTitle}".`);
-        if (/\b(cover|karaoke|instrumental|reaction|parody|remix)\b/i.test(candTitleRaw) && !/\b(cover|remix)\b/i.test(target.rawTitle)) {
+        if (isEpisodicDerivativeOrPromo || sharedSignals.hasClipOrCompilationTag || isGenericClip) {
           identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
-          score = 0.48;
-          contradictoryEvidence.push('Candidate is a cover, reaction, or derivative version rather than the original master.');
+          score = 0.44;
+          contradictoryEvidence.push('Candidate is a clip, trailer, recap, or compilation rather than a full episode.');
+        } else if (isEpisodicAlteredOrPartial) {
+          identityRelationship = 'EXACT_TARGET_MATCH';
+          score = 0.68;
         } else {
           identityRelationship = 'EXACT_TARGET_MATCH';
-          score = 0.93;
-          if (/official\s+music\s+video|official\s+video/i.test(candTitleRaw)) {
-            supportingEvidence.push('Identified as Official Music Video.');
+          score = 0.82;
+        }
+      }
+    } else if (target.contentType === 'MUSIC_VIDEO') {
+      const artist = (target.artistOrCreator || target.primaryTitle).trim();
+      const track = (target.trackTitle || target.subTitleOrEpisodeTitle || '').trim();
+      const hasArtist = artist.length >= 2 && this.matchesNormalizedPhrase(titleAndUrlText, artist);
+      const hasTrack = track.length >= 2 && this.matchesNormalizedPhrase(titleAndUrlText, track);
+
+      const supportingHasArtist =
+        artist.length >= 2 && Boolean(supportingMetadataText) && this.matchesNormalizedPhrase(supportingMetadataText, artist);
+      const supportingHasTrack =
+        track.length >= 2 && Boolean(supportingMetadataText) && this.matchesNormalizedPhrase(supportingMetadataText, track);
+
+      const isMusicEditorialOrPromo =
+        (sharedSignals.hasPromoOrTrailerTag && !isReferenceTrailer) ||
+        sharedSignals.hasReactionReviewBreakdownTag ||
+        sharedSignals.hasEditorialNewsHeadlineTag ||
+        (sharedSignals.hasBehindTheScenesTag && !sharedSignals.hasBundledPrimaryVideoWithBonus);
+
+      if (hasArtist && hasTrack) {
+        supportingEvidence.push(
+          `Matches artist "${target.artistOrCreator || target.primaryTitle}" and track "${target.trackTitle || target.subTitleOrEpisodeTitle}".`
+        );
+
+        if (sharedSignals.hasMusicDerivativePerformanceTag) {
+          // Tier 3: Piano/guitar covers, tutorials, playthroughs, chords/tabs, parodies, instrumentals
+          identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+          score = 0.40;
+          contradictoryEvidence.push(
+            'Candidate is a derivative performance, cover, instrumental, playthrough, or tutorial rather than the original music video.'
+          );
+        } else if (isMusicEditorialOrPromo && !sharedSignals.hasBundledPrimaryVideoWithBonus) {
+          // Tier 3: Reactions, interviews, news, teasers, listicles, promotional commentary
+          identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+          score = sharedSignals.hasPromoOrTrailerTag ? 0.38 : sharedSignals.hasEditorialNewsHeadlineTag ? 0.36 : 0.42;
+          contradictoryEvidence.push(
+            'Candidate is editorial news, a teaser, reaction, interview, review, or listicle rather than a direct music video reupload.'
+          );
+        } else if (
+          (sharedSignals.hasAlteredOrPartialCopyTag || sharedSignals.hasMusicLyricOrAudioVariantTag) &&
+          !(sharedSignals.hasExplicitOfficialVideoCue && !sharedSignals.hasAlteredOrPartialCopyTag && !/\b(slowed|reverb|sped\s*up|nightcore|remix|karaoke|mashup|1\s*hour|one\s*hour|loop)\b/i.test(candTitleRaw))
+        ) {
+          // Tier 2: Altered, mirrored, cropped, cut/shortened, lyrics, slowed, reverb, sped-up, remix, karaoke, or looped copies
+          // Remains EXACT_TARGET_MATCH in Tier 2 (0.58–0.76) so genuine piracy variants are NEVER rejected before forensic verification.
+          identityRelationship = 'EXACT_TARGET_MATCH';
+          const isHeavilyTransformedAudio = /\b(slowed|reverb|sped\s*up|speed\s*up|nightcore|8d\s+audio|remix|mashup|karaoke|1\s*hour|one\s*hour|loop)\b/i.test(
+            candTitleRaw
+          );
+          score = isHeavilyTransformedAudio ? 0.62 : 0.72;
+          if (sharedSignals.hasExplicitOfficialVideoCue) {
+            supportingEvidence.push('Includes explicit music video / official video cue alongside variant/cut tag.');
             score += 0.04;
           }
+          if (sharedSignals.hasSubtitleOrTranslationTag) {
+            supportingEvidence.push('Includes translated/subtitled copy cue.');
+            score += 0.02;
+          }
+          if (sharedSignals.hasDirectVideoAsset) {
+            score += 0.01;
+          }
+          missingMetadata.push(
+            'Candidate indicates an altered, partial, mirrored, lyric, or audio-modified variant; retained in Tier 2 for forensic verification.'
+          );
+          score = this.applySoftDurationSignal({
+            score: Math.min(0.77, score),
+            candDurationSec: candidate.media_duration_sec,
+            refDurationSec: reference?.duration_sec,
+            supportingEvidence,
+            missingMetadata,
+            minFloor: 0.54,
+            maxCap: 0.77
+          });
+        } else {
+          // Tier 1: Direct original/reupload, 4K/60FPS/Remaster, translated/subtitled official MV, broadcast mirror
+          identityRelationship = 'EXACT_TARGET_MATCH';
+          score = 0.89;
+          if (sharedSignals.hasExplicitOfficialVideoCue) {
+            supportingEvidence.push('Identified as Official Music Video / MV.');
+            score += 0.05;
+          }
+          if (sharedSignals.hasQualityOrReuploadTag) {
+            supportingEvidence.push('Contains high-definition, remaster, 60FPS, or reupload indicator.');
+            score += 0.02;
+          }
+          if (sharedSignals.hasSubtitleOrTranslationTag) {
+            supportingEvidence.push('Subtitled or translated music video copy detected.');
+            score += 0.01;
+          }
+          if (sharedSignals.hasDirectVideoAsset) {
+            score += 0.01;
+          }
+          if (sharedSignals.hasBundledPrimaryVideoWithBonus) {
+            supportingEvidence.push('Bundled official video with bonus/expanded edition content.');
+            score = Math.min(score, 0.88);
+          }
+          score = this.applySoftDurationSignal({
+            score,
+            candDurationSec: candidate.media_duration_sec,
+            refDurationSec: reference?.duration_sec,
+            supportingEvidence,
+            missingMetadata,
+            minFloor: 0.78
+          });
         }
       } else if (hasArtist && !hasTrack) {
-        // Same artist, but different song or generic artist page!
-        if (candSplitParts.length >= 2 && candSplitParts[1].toLowerCase() !== track) {
+        if (
+          supportingHasTrack &&
+          !isMusicEditorialOrPromo &&
+          !sharedSignals.hasMusicDerivativePerformanceTag &&
+          !(candSplitParts.length >= 2 && candSplitParts[1].length >= 3 && !/\b(video|official|music|new|mv|hd|4k|sub|full|reupload|exclusive)\b/i.test(candSplitParts[1]))
+        ) {
+          // Tier 2: Artist in title + track corroborated by supporting description/channel (e.g. translated/obfuscated title)
+          identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+          score = 0.62;
+          supportingEvidence.push(`Matches artist "${artist}" and supporting metadata references track "${track}".`);
+          missingMetadata.push(`Track title "${track}" not explicitly stated in candidate title.`);
+        } else if (candSplitParts.length >= 2 && !this.matchesNormalizedPhrase(candSplitParts[1], track)) {
+          // Tier 4: Same artist, clearly a different song
           identityRelationship = 'DIFFERENT_EPISODE_OR_ITEM';
           score = 0.24;
           contradictoryEvidence.push(
             `Matches artist "${target.artistOrCreator || target.primaryTitle}" but identifies a different track ("${candSplitParts.slice(1).join(' ')}" vs target "${target.trackTitle}").`
           );
         } else {
+          // Tier 3: Generic artist mention without target track
           identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
-          score = 0.48;
-          missingMetadata.push(`Mentions artist "${target.artistOrCreator || target.primaryTitle}" without specifying target track "${target.trackTitle}".`);
+          score = 0.44;
+          missingMetadata.push(
+            `Mentions artist "${target.artistOrCreator || target.primaryTitle}" without specifying target track "${target.trackTitle}".`
+          );
         }
       } else if (!hasArtist && hasTrack && track.split(/\s+/).length >= 2) {
-        identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
-        score = 0.42;
         supportingEvidence.push(`Matches track title "${target.trackTitle}".`);
         missingMetadata.push(`Artist "${target.artistOrCreator}" not confirmed in candidate title.`);
+        if (sharedSignals.hasMusicDerivativePerformanceTag || isMusicEditorialOrPromo) {
+          // Tier 3: Derivative/editorial mentioning track only
+          identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+          score = 0.36;
+          contradictoryEvidence.push('Candidate appears to be derivative or editorial content mentioning track without artist confirmation.');
+        } else if (supportingHasArtist) {
+          // Tier 2: Track in title + artist corroborated by description/channel
+          identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+          score = 0.66;
+          supportingEvidence.push(`Supporting description/channel corroborates artist "${artist}".`);
+        } else if (sharedSignals.hasExplicitOfficialVideoCue || sharedSignals.hasQualityOrReuploadTag || sharedSignals.hasAlteredOrPartialCopyTag || sharedSignals.hasSubtitleOrTranslationTag) {
+          // Tier 2: Missing artist in title (e.g. "Patient Zero (Official MV 4K)" or mirrored/subtitled copy)
+          identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+          score = 0.58;
+        } else {
+          // Tier 3: Track-only match without artist or video-copy context
+          identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+          score = 0.42;
+        }
       } else {
+        // Tier 4: Unrelated content (descriptions alone can NEVER establish a music video match)
         identityRelationship = 'UNRELATED_CONTENT';
         score = 0.05;
         contradictoryEvidence.push(
@@ -1189,56 +1833,306 @@ export class CandidateResearchEngine {
     } else if (target.contentType === 'LIVE_SPORTS') {
       const matchedTeams = target.participants.filter(t => candTeams.includes(t));
       const hasExtraContradictoryTeam = candTeams.some(t => target.participants.length > 0 && !target.participants.includes(t));
+      const supportingTeams = supportingMetadataText ? this.detectTeams(supportingMetadataText) : [];
+      const supportingFixture = supportingMetadataText ? this.detectSportsFixture(supportingMetadataText) : undefined;
+      const hasConflictingYear = Boolean(
+        target.releaseYear &&
+        candYear &&
+        candYear !== target.releaseYear
+      );
+      const isGenericFixtureOnly =
+        Boolean(target.fixtureOrFormat && /^\d+(?:ST|ND|RD|TH)\s+/i.test(target.fixtureOrFormat)) &&
+        Boolean(!candFixture || !/^\d+(?:ST|ND|RD|TH)\s+/i.test(candFixture));
+      const hasConflictingFixture = Boolean(
+        target.fixtureOrFormat &&
+        candFixture &&
+        !isGenericFixtureOnly &&
+        target.fixtureOrFormat !== candFixture
+      );
 
       if (target.participants.length >= 2 && matchedTeams.length === target.participants.length && !hasExtraContradictoryTeam) {
         supportingEvidence.push(`Matches participating teams: ${target.participants.join(' vs ')}.`);
-        if (target.fixtureOrFormat && candFixture && target.fixtureOrFormat !== candFixture) {
+
+        if (hasConflictingYear) {
+          // Tier 4: Different broadcast year
           identityRelationship = 'DIFFERENT_EPISODE_OR_ITEM';
-          score = 0.28;
+          score = 0.22;
+          contradictoryEvidence.push(
+            `Candidate event year (${candYear}) contradicts registered target broadcast year (${target.releaseYear}).`
+          );
+        } else if (hasConflictingFixture) {
+          // Tier 4: Different fixture (e.g. 2nd ODI vs 1st T20I)
+          identityRelationship = 'DIFFERENT_EPISODE_OR_ITEM';
+          score = 0.26;
           contradictoryEvidence.push(
             `Candidate fixture (${candFixture}) contradicts target fixture (${target.fixtureOrFormat}).`
           );
+        } else if (isSportsTextArticleOrScorecard) {
+          // Tier 3: Scorecards, news articles, "where to watch" guides
+          identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+          score = 0.32;
+          supportingEvidence.push(`References ${target.fixtureOrFormat || 'target fixture'} in editorial/scorecard context.`);
+          contradictoryEvidence.push(
+            'Candidate is a text news article, live-score page, or "when and where to watch" guide rather than an unauthorized video stream.'
+          );
+        } else if (sharedSignals.hasSportsPreviewOrAnalysisTag || (sharedSignals.hasPromoOrTrailerTag && !isReferenceTrailer) || sharedSignals.hasReactionReviewBreakdownTag) {
+          // Tier 3: Match previews, post-match analysis, tactical breakdowns, predictions, reactions
+          identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+          score = 0.38;
+          contradictoryEvidence.push(
+            'Candidate is a match preview, post-match analysis, prediction, or reaction rather than the match broadcast.'
+          );
+        } else if (sharedSignals.hasSportsCommentaryOrWatchAlongTag) {
+          // Tier 3: Commentary-only / watch-along / fan-chat discussions (demoted, not deleted)
+          identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+          score = 0.46;
+          supportingEvidence.push(`References ${candFixture || target.fixtureOrFormat || 'target matchup'} in commentary/watch-along context.`);
+          contradictoryEvidence.push(
+            'Candidate indicates commentary-only, watch-along, or fan-chat coverage rather than a direct broadcast stream.'
+          );
+        } else if (sharedSignals.hasSportsHighlightsOnlyTag) {
+          // Tier 3 (high): Highlights / shortened highlights compilation (demoted below live streams, full replays, and partial recordings)
+          identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+          score = isGenericFixtureOnly ? 0.42 : 0.49;
+          supportingEvidence.push(`Matches participating teams${candFixture ? ` and ${candFixture}` : ''} highlights context.`);
+          missingMetadata.push('Candidate is a highlights compilation rather than the full match broadcast; demoted to Tier 3.');
+        } else if (isGenericFixtureOnly) {
+          // Missing specific fixture number (e.g. "India vs New Zealand Live Stream HD")
+          missingMetadata.push(
+            `Specific fixture (${target.fixtureOrFormat}) not specified in candidate title/URL.`
+          );
+          if (supportingFixture && supportingFixture === target.fixtureOrFormat) {
+            // Tier 2: Supporting description confirms the exact fixture!
+            identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+            score = 0.66;
+            supportingEvidence.push(`Supporting metadata corroborates exact fixture (${target.fixtureOrFormat}).`);
+          } else if (sharedSignals.hasSportsLiveOrFullBroadcastTag || sharedSignals.hasSportsAltFeedOrPartialTag) {
+            // Tier 2: Active live stream / full-match replay missing fixture number (false-negative protection)
+            identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+            score = 0.60;
+            supportingEvidence.push('Candidate exhibits live broadcast or full-match replay cues despite missing fixture number.');
+          } else {
+            // Tier 3: Generic series mention without fixture or broadcast cues
+            identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+            score = 0.46;
+          }
+        } else if (sharedSignals.hasSportsAltFeedOrPartialTag || sharedSignals.hasAlteredOrPartialCopyTag) {
+          // Tier 2: Delayed broadcast, different commentary/language feed, partial recording (1st half/innings), or mirrored/cropped stream
+          identityRelationship = 'EXACT_TARGET_MATCH';
+          score = 0.72;
+          if (target.fixtureOrFormat && candFixture === target.fixtureOrFormat) {
+            supportingEvidence.push(`Matches exact fixture format: ${candFixture}.`);
+            score += 0.03;
+          }
+          missingMetadata.push('Candidate indicates an alternate-language feed, delayed broadcast, or partial/altered recording; prioritized in Tier 2 for forensic verification.');
+          score = Math.min(0.77, score);
         } else {
+          // Tier 1: Exact match live stream, full-match replay, or broadcast mirror
           identityRelationship = 'EXACT_TARGET_MATCH';
           score = 0.90;
           if (target.fixtureOrFormat && candFixture === target.fixtureOrFormat) {
             supportingEvidence.push(`Matches exact fixture format: ${candFixture}.`);
             score += 0.05;
-          } else if (target.fixtureOrFormat && !candFixture) {
-            missingMetadata.push(`Specific fixture (${target.fixtureOrFormat}) not explicitly tagged in candidate title.`);
-            score -= 0.06;
+          }
+          if (target.releaseYear && candYear === target.releaseYear) {
+            supportingEvidence.push(`Matches broadcast year: ${candYear}.`);
+            score += 0.02;
           }
           if (target.competition && candCompetition === target.competition) {
             supportingEvidence.push(`Matches competition: ${candCompetition}.`);
-            score += 0.03;
+            score += 0.02;
+          }
+          if (sharedSignals.hasSportsLiveOrFullBroadcastTag) {
+            supportingEvidence.push('Identified as live broadcast, full-match replay, or direct stream.');
+            score = Math.min(0.99, score + 0.02);
           }
         }
       } else if (matchedTeams.length === 1 && hasExtraContradictoryTeam) {
+        // Tier 4: Different matchup involving one of the teams (e.g. IND vs AUS)
         identityRelationship = 'DIFFERENT_EPISODE_OR_ITEM';
-        score = 0.20;
+        score = 0.18;
         contradictoryEvidence.push(
           `Candidate matchup (${candTeams.join(' vs ')}) contradicts target matchup (${target.participants.join(' vs ')}).`
         );
-      } else if (matchedTeams.length >= 1 || (target.competition && candCompetition === target.competition)) {
+      } else if (matchedTeams.length === 1) {
+        const supportingCompletesMatchup =
+          target.participants.length >= 2 &&
+          target.participants.every(t => candTeams.includes(t) || supportingTeams.includes(t)) &&
+          !hasConflictingFixture &&
+          !hasConflictingYear;
+        if (supportingCompletesMatchup && sharedSignals.hasSportsLiveOrFullBroadcastTag && !sharedSignals.hasSportsPreviewOrAnalysisTag) {
+          // Tier 2: Abbreviated title with one team + live stream cue + supporting description confirming full matchup
+          identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+          score = 0.58;
+          supportingEvidence.push(`Supporting metadata corroborates second participating team for ${target.participants.join(' vs ')}.`);
+          missingMetadata.push('Second participating team omitted from candidate title.');
+        } else {
+          // Tier 4: Mentions only one team without target matchup
+          identityRelationship = 'DIFFERENT_EPISODE_OR_ITEM';
+          score = 0.20;
+          contradictoryEvidence.push(
+            `Candidate mentions only ${matchedTeams[0]} and does not match the required ${target.participants.join(' vs ')} fixture.`
+          );
+        }
+      } else if (
+        target.participants.length >= 2 &&
+        candTeams.length === 0 &&
+        target.participants.every(t => supportingTeams.includes(t)) &&
+        ((target.fixtureOrFormat && candFixture === target.fixtureOrFormat) || (target.competition && candCompetition === target.competition)) &&
+        sharedSignals.hasSportsLiveOrFullBroadcastTag &&
+        !hasConflictingFixture &&
+        !hasConflictingYear
+      ) {
+        // Tier 2: Obfuscated/abbreviated stream title (e.g. "5th T20I Live HD Stream") with teams corroborated in description
         identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
-        score = 0.50;
-        supportingEvidence.push(
-          `Shares partial tournament/team context (${matchedTeams.join(', ') || candCompetition}).`
-        );
-        missingMetadata.push(`Full matchup (${target.participants.join(' vs ')}) not confirmed in candidate metadata.`);
-      } else if (matchesPrimaryWork) {
-        identityRelationship = 'EXACT_TARGET_MATCH';
-        score = 0.85;
-        supportingEvidence.push(`Matches event title "${target.primaryTitle}".`);
+        score = 0.58;
+        supportingEvidence.push(`Fixture/competition matched in title and teams (${target.participants.join(' vs ')}) corroborated by supporting metadata.`);
+        missingMetadata.push('Team names omitted or abbreviated in candidate title.');
+      } else if (target.participants.length === 0 && matchesPrimaryWork) {
+        if (sharedSignals.hasSportsPreviewOrAnalysisTag || sharedSignals.hasSportsCommentaryOrWatchAlongTag || sharedSignals.hasSportsHighlightsOnlyTag) {
+          identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+          score = 0.44;
+        } else {
+          identityRelationship = 'EXACT_TARGET_MATCH';
+          score = 0.85;
+          supportingEvidence.push(`Matches event title "${target.primaryTitle}".`);
+        }
       } else {
+        // Tier 4: Unrelated content
         identityRelationship = 'UNRELATED_CONTENT';
-        score = 0.05;
+        score = 0.04;
         contradictoryEvidence.push(
-          `Candidate sports/event identity does not match "${target.identitySummary}".`
+          `Candidate content ("${detectedWorkTitle || candTitleRaw}") does not match participating teams (${target.participants.join(' vs ')}) or fixture (${target.fixtureOrFormat || target.identitySummary}).`
+        );
+      }
+    } else if (target.contentType === 'MOVIE') {
+      const targetPartNum = this.extractSequelPartNumber(target.primaryTitle);
+      const candPartNum = this.extractSequelPartNumber(titleAndUrlText);
+      const hasConflictingSequelPart = Boolean(targetPartNum && candPartNum && targetPartNum !== candPartNum);
+      const supportingConfirmsTitle =
+        Boolean(supportingMetadataText) && this.matchesNormalizedPhrase(supportingMetadataText, target.primaryTitle);
+
+      const isMoviePromoOrDerivative =
+        (sharedSignals.hasPromoOrTrailerTag && !isReferenceTrailer) ||
+        sharedSignals.hasReactionReviewBreakdownTag ||
+        sharedSignals.hasClipOrCompilationTag ||
+        (sharedSignals.hasBehindTheScenesTag && !sharedSignals.hasBundledPrimaryVideoWithBonus);
+
+      if (matchesPrimaryWork) {
+        supportingEvidence.push(`Matches target movie title "${target.primaryTitle}".`);
+        if (target.releaseYear && candYear && Math.abs(target.releaseYear - candYear) > 1) {
+          // Tier 4: Conflicting release year (different movie/remake)
+          identityRelationship = 'DIFFERENT_EPISODE_OR_ITEM';
+          score = 0.26;
+          contradictoryEvidence.push(
+            `Candidate release year (${candYear}) contradicts target release year (${target.releaseYear}).`
+          );
+        } else if (hasConflictingSequelPart) {
+          // Tier 4: Different installment/part of the same franchise
+          identityRelationship = 'DIFFERENT_EPISODE_OR_ITEM';
+          score = 0.24;
+          contradictoryEvidence.push(
+            `Candidate identifies Part ${candPartNum}, which contradicts target installment Part ${targetPartNum}.`
+          );
+        } else if (isMoviePromoOrDerivative) {
+          // Tier 3: Trailers, teasers, reviews, reactions, clips, breakdowns (demoted, not deleted)
+          identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+          score = sharedSignals.hasPromoOrTrailerTag ? 0.44 : 0.40;
+          contradictoryEvidence.push(
+            'Candidate is a trailer, teaser, review, reaction, or promotional clip rather than the full feature film.'
+          );
+        } else if (sharedSignals.hasAlteredOrPartialCopyTag) {
+          // Tier 2: Partial, cut, mirrored, cropped, resized, or multi-part movie reupload
+          identityRelationship = 'EXACT_TARGET_MATCH';
+          score = 0.70;
+          if (target.releaseYear && candYear === target.releaseYear) {
+            supportingEvidence.push(`Matches release year (${target.releaseYear}).`);
+            score += 0.04;
+          }
+          missingMetadata.push('Candidate appears to be a partial, mirrored, cropped, or edited movie copy; retained in Tier 2 for forensic verification.');
+          score = Math.min(0.77, score);
+        } else if (
+          target.releaseYear &&
+          !candYear &&
+          !sharedSignals.hasQualityOrReuploadTag &&
+          !sharedSignals.hasSubtitleOrTranslationTag &&
+          !sharedSignals.hasDirectVideoAsset
+        ) {
+          // Tier 2: Movie title match with missing release year and no full-movie/encoding cues
+          identityRelationship = 'EXACT_TARGET_MATCH';
+          score = 0.74;
+          missingMetadata.push(`Release year (${target.releaseYear}) and full-feature encoding cues not specified in candidate metadata.`);
+        } else {
+          // Tier 1: Full-movie copy (including different resolutions, remastered, dubbed, subtitled, WEB-DL/BluRay)
+          identityRelationship = 'EXACT_TARGET_MATCH';
+          score = 0.90;
+          if (target.releaseYear && candYear === target.releaseYear) {
+            supportingEvidence.push(`Matches release year (${target.releaseYear}).`);
+            score += 0.05;
+          } else if (target.releaseYear && !candYear) {
+            missingMetadata.push(`Release year (${target.releaseYear}) not specified in candidate metadata.`);
+            score = 0.84;
+          }
+          if (sharedSignals.hasQualityOrReuploadTag) {
+            supportingEvidence.push('Contains full-movie, resolution, encoding, or edition indicator.');
+            score = Math.min(0.99, score + 0.02);
+          }
+          if (sharedSignals.hasSubtitleOrTranslationTag) {
+            supportingEvidence.push('Dubbed or subtitled movie copy detected.');
+          }
+          if (sharedSignals.hasDirectVideoAsset) {
+            score = Math.min(0.99, score + 0.02);
+          }
+          score = this.applySoftDurationSignal({
+            score,
+            candDurationSec: candidate.media_duration_sec,
+            refDurationSec: reference?.duration_sec,
+            supportingEvidence,
+            missingMetadata,
+            minFloor: 0.68
+          });
+        }
+      } else if (
+        supportingConfirmsTitle &&
+        !isMoviePromoOrDerivative &&
+        !hasConflictingSequelPart &&
+        (!target.releaseYear || !candYear || Math.abs(target.releaseYear - candYear) <= 1) &&
+        ((target.releaseYear && candYear === target.releaseYear) || sharedSignals.hasQualityOrReuploadTag || sharedSignals.hasSubtitleOrTranslationTag)
+      ) {
+        // Tier 2: Translated/modified movie title corroborated by supporting description + year/copy cues (never Tier 1!)
+        identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
+        score = 0.60;
+        supportingEvidence.push(`Supporting description/metadata corroborates target movie "${target.primaryTitle}".`);
+        missingMetadata.push('Original movie title modified or translated in candidate title.');
+      } else if (partialPrimaryOverlap && hasConflictingSequelPart) {
+        // Tier 4: Different installment/part of the same franchise (e.g. Part One vs Part Two)
+        identityRelationship = 'DIFFERENT_EPISODE_OR_ITEM';
+        score = 0.24;
+        contradictoryEvidence.push(
+          `Candidate identifies Part ${candPartNum}, which contradicts target installment Part ${targetPartNum} of "${target.primaryTitle}".`
+        );
+      } else if (partialPrimaryOverlap) {
+        // Tier 4: Different film with partial word overlap
+        identityRelationship = 'UNRELATED_CONTENT';
+        score = 0.12;
+        contradictoryEvidence.push(
+          `Candidate only shares partial word overlap (${matchedCoreTokens.join(', ')}) with "${target.primaryTitle}".`
+        );
+      } else {
+        // Tier 4: Unrelated film
+        identityRelationship = 'UNRELATED_CONTENT';
+        score = 0.04;
+        contradictoryEvidence.push(
+          `Candidate title "${detectedWorkTitle || candTitleRaw}" is unrelated to target "${target.primaryTitle}".`
         );
       }
     } else {
-      // MOVIE / VOD_FEATURE / GENERAL
+      // GENERAL / COMMERCIAL / TRAILER and other supported audiovisual references
+      const isGeneralDerivative =
+        sharedSignals.hasReactionReviewBreakdownTag ||
+        (sharedSignals.hasPromoOrTrailerTag && !isReferenceTrailer && !isReferenceCommercial) ||
+        (sharedSignals.hasBehindTheScenesTag && !sharedSignals.hasBundledPrimaryVideoWithBonus);
+
       if (matchesPrimaryWork) {
         supportingEvidence.push(`Matches target work title "${target.primaryTitle}".`);
         if (target.releaseYear && candYear && Math.abs(target.releaseYear - candYear) > 1) {
@@ -1247,21 +2141,35 @@ export class CandidateResearchEngine {
           contradictoryEvidence.push(
             `Candidate release year (${candYear}) contradicts target release year (${target.releaseYear}).`
           );
-        } else if (isGenericClip) {
+        } else if (isGeneralDerivative) {
+          // Tier 3: Commentary, review, reaction, behind-the-scenes (preserves trailer/commercial references!)
           identityRelationship = 'TARGET_SERIES_OR_ARTIST_GENERIC';
-          score = 0.52;
-          contradictoryEvidence.push(
-            'Candidate is a trailer, review, or clip rather than the full target feature.'
-          );
-        } else {
+          score = 0.44;
+          contradictoryEvidence.push('Candidate is a reaction, review, commentary, or derivative clip rather than the target video.');
+        } else if (sharedSignals.hasAlteredOrPartialCopyTag) {
+          // Tier 2: Partial, mirrored, cropped, or edited copy
           identityRelationship = 'EXACT_TARGET_MATCH';
-          score = 0.90;
+          score = 0.70;
+          missingMetadata.push('Candidate indicates an altered or partial copy; retained in Tier 2 for forensic verification.');
+        } else {
+          // Tier 1: Direct match for GENERAL / COMMERCIAL / TRAILER
+          identityRelationship = 'EXACT_TARGET_MATCH';
+          score = 0.88;
           if (target.releaseYear && candYear === target.releaseYear) {
-            supportingEvidence.push(`Matches release year (${target.releaseYear}).`);
+            supportingEvidence.push(`Matches year (${target.releaseYear}).`);
             score += 0.05;
-          } else if (target.releaseYear && !candYear) {
-            missingMetadata.push(`Release year (${target.releaseYear}) not specified in candidate metadata.`);
           }
+          if (sharedSignals.hasQualityOrReuploadTag || sharedSignals.hasDirectVideoAsset) {
+            score = Math.min(0.97, score + 0.03);
+          }
+          score = this.applySoftDurationSignal({
+            score,
+            candDurationSec: candidate.media_duration_sec,
+            refDurationSec: reference?.duration_sec,
+            supportingEvidence,
+            missingMetadata,
+            minFloor: 0.68
+          });
         }
       } else if (partialPrimaryOverlap) {
         identityRelationship = 'UNRELATED_CONTENT';
@@ -1284,7 +2192,8 @@ export class CandidateResearchEngine {
       score = Math.min(score, 0.35);
     }
 
-    const clampedScore = Number(Math.max(0.0, Math.min(0.99, score)).toFixed(2));
+    const clampedScore = Number(Math.max(0.01, Math.min(0.99, score)).toFixed(2));
+    const priorityTier = this.classifyPriorityTier(clampedScore, identityRelationship);
 
     let researchStatus: CandidateResearchEvaluation['research_status'] = 'COMPLETE';
     if (identityRelationship === 'UNRELATED_CONTENT') {
@@ -1296,17 +2205,25 @@ export class CandidateResearchEngine {
     }
 
     const pct = Math.round(clampedScore * 100);
+    const tierLabelMap: Record<RelevancePriorityTier, string> = {
+      TIER_1_HIGH_PRIORITY_REUPLOAD: 'Tier 1 — High-Priority Reupload',
+      TIER_2_RELEVANT_UNCERTAIN: 'Tier 2 — Relevant / Uncertain',
+      TIER_3_RELATED_CONTENT: 'Tier 3 — Related Content',
+      TIER_4_IRRELEVANT_CONFLICTING: 'Tier 4 — Irrelevant / Conflicting'
+    };
+    const tierLabel = tierLabelMap[priorityTier];
+
     let rankingExplanation = '';
-    if (identityRelationship === 'EXACT_TARGET_MATCH') {
-      rankingExplanation = `High priority (${pct}% research relevance): Credibly identifies exact target "${target.identitySummary}" (${supportingEvidence.slice(0, 2).join(' ')})`;
-    } else if (identityRelationship === 'TARGET_SERIES_OR_ARTIST_GENERIC') {
-      rankingExplanation = `Ranked below exact matches (${pct}% research relevance): Relates to "${target.primaryTitle}" generally, but lacks specific episode/item identity (${missingMetadata[0] || contradictoryEvidence[0] || 'generic mention'}).`;
+    if (priorityTier === 'TIER_1_HIGH_PRIORITY_REUPLOAD') {
+      rankingExplanation = `${tierLabel} (${pct}% research relevance): Credibly identifies exact target "${target.identitySummary}" (${supportingEvidence.slice(0, 2).join(' ')})`;
+    } else if (priorityTier === 'TIER_2_RELEVANT_UNCERTAIN') {
+      rankingExplanation = `${tierLabel} (${pct}% research relevance): Potentially relevant or modified copy of "${target.identitySummary}" — retained for forensic verification (${missingMetadata[0] || supportingEvidence[0] || 'requires perceptual confirmation'}).`;
+    } else if (priorityTier === 'TIER_3_RELATED_CONTENT') {
+      rankingExplanation = `${tierLabel} (${pct}% research relevance): Related to "${target.primaryTitle}" but lower reupload likelihood (${contradictoryEvidence[0] || missingMetadata[0] || 'derivative or generic mention'}).`;
     } else if (identityRelationship === 'DIFFERENT_EPISODE_OR_ITEM') {
-      rankingExplanation = `Demoted for conflicting identity (${pct}% research relevance): ${contradictoryEvidence[0] || 'Identifies a different episode, track, or fixture than the registered target.'}`;
-    } else if (identityRelationship === 'INSUFFICIENT_METADATA') {
-      rankingExplanation = `Held for inspection (${pct}% research relevance): ${missingMetadata[0] || 'Insufficient metadata in URL/title; requires stream verification.'}`;
+      rankingExplanation = `${tierLabel} (${pct}% research relevance): ${contradictoryEvidence[0] || 'Identifies a different episode, track, movie, or fixture than the registered target.'}`;
     } else {
-      rankingExplanation = `Low rank / Rejected (${pct}% research relevance): ${contradictoryEvidence[0] || 'Candidate content appears unrelated to the registered target.'}`;
+      rankingExplanation = `${tierLabel} (${pct}% research relevance): ${contradictoryEvidence[0] || 'Candidate content appears unrelated to the registered target.'}`;
     }
 
     return {
@@ -1371,6 +2288,13 @@ export class CandidateResearchEngine {
       UNRELATED_CONTENT: 1
     };
 
+    const tierPriority: Record<RelevancePriorityTier, number> = {
+      TIER_1_HIGH_PRIORITY_REUPLOAD: 4,
+      TIER_2_RELEVANT_UNCERTAIN: 3,
+      TIER_3_RELATED_CONTENT: 2,
+      TIER_4_IRRELEVANT_CONFLICTING: 1
+    };
+
     return [...candidates].sort((a, b) => {
       // 1. Confirmed forensic + non-contradictory identity match first
       const aConfirmed =
@@ -1389,22 +2313,27 @@ export class CandidateResearchEngine {
           : 0;
       if (aConfirmed !== bConfirmed) return bConfirmed - aConfirmed;
 
-      // 2. Identity relationship tier (EXACT_TARGET_MATCH > GENERIC > INSUFFICIENT_METADATA > DIFFERENT_EPISODE > UNRELATED)
+      // 2. Shared Four-Tier Priority Band (Tier 1 > Tier 2 > Tier 3 > Tier 4)
+      const aScore = a.research_relevance_score ?? a.metadata_relevance_score ?? 0;
+      const bScore = b.research_relevance_score ?? b.metadata_relevance_score ?? 0;
+      const aTier = tierPriority[this.classifyPriorityTier(aScore, a.identity_relationship)];
+      const bTier = tierPriority[this.classifyPriorityTier(bScore, b.identity_relationship)];
+      if (aTier !== bTier) return bTier - aTier;
+
+      // 3. Identity relationship priority within the same tier
       const aRelTier = relationshipPriority[a.identity_relationship || 'INSUFFICIENT_METADATA'] || 3;
       const bRelTier = relationshipPriority[b.identity_relationship || 'INSUFFICIENT_METADATA'] || 3;
       if (aRelTier !== bRelTier) return bRelTier - aRelTier;
 
-      // 3. Research relevance score descending
-      const aScore = a.research_relevance_score ?? a.metadata_relevance_score ?? 0;
-      const bScore = b.research_relevance_score ?? b.metadata_relevance_score ?? 0;
+      // 4. Research relevance score descending
       if (Math.abs(bScore - aScore) >= 0.02) return bScore - aScore;
 
-      // 4. Prefer verified/direct video assets over general webpages
+      // 5. Prefer verified/direct video assets over general webpages
       const aVideo = a.media_url || a.candidate_classification === 'VERIFIED_VIDEO_ASSET' || a.candidate_classification === 'VIDEO_ASSET' ? 1 : 0;
       const bVideo = b.media_url || b.candidate_classification === 'VERIFIED_VIDEO_ASSET' || b.candidate_classification === 'VIDEO_ASSET' ? 1 : 0;
       if (aVideo !== bVideo) return bVideo - aVideo;
 
-      // 5. Fallback to visual similarity score if analyzed
+      // 6. Fallback to visual similarity score if analyzed
       const aVis = a.visual_similarity_score ?? 0;
       const bVis = b.visual_similarity_score ?? 0;
       if (Math.abs(bVis - aVis) >= 0.02) return bVis - aVis;

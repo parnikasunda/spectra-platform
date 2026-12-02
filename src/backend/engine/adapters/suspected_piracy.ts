@@ -245,6 +245,90 @@ export class SuspectedPiracyAdapter implements SourceAdapter {
     return { assetKind: 'DISCOVERED_PAGE', candidateClassification: 'GENERAL_WEBPAGE', suggestedType: 'HTML_PLAYER' };
   }
 
+  /**
+   * Validates that a link scraped from a seed homepage actually references the target work
+   * rather than being a generic proxy/mirror domain or navigation link (e.g. "https://kickasstorrents.to").
+   */
+  public static isRelevantSeedLink(
+    linkText: string,
+    href: string,
+    cleanQuery: string,
+    referenceTitle?: string
+  ): { relevant: boolean; score: number } {
+    const trimmedText = linkText.trim();
+    if (!trimmedText || trimmedText.length < 4) return { relevant: false, score: 0 };
+
+    // Reject bare URLs / domain-only mirror links (e.g. "https://kickasstorrents.to", "thekat.app")
+    if (/^https?:\/\//i.test(trimmedText)) return { relevant: false, score: 0 };
+    if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(\/)?$/i.test(trimmedText)) return { relevant: false, score: 0 };
+
+    let urlPath = '';
+    try {
+      const parsed = new URL(href);
+      urlPath = `${parsed.pathname} ${parsed.search}`.replace(/[-_/+=?&]+/g, ' ').trim();
+      // Root-only mirror homepages with no path/query cannot be content-specific video pages
+      if ((parsed.pathname === '/' || parsed.pathname === '') && !parsed.search) {
+        return { relevant: false, score: 0 };
+      }
+    } catch {
+      return { relevant: false, score: 0 };
+    }
+
+    const combinedLower = `${trimmedText} ${urlPath}`.toLowerCase();
+    const target = CandidateResearchEngine.parseReferenceTargetIdentity(
+      { title: referenceTitle || cleanQuery },
+      cleanQuery
+    );
+
+    // Require genuine target token overlap (never let opaque INSUFFICIENT_METADATA 0.34 links pass)
+    const coreTokens = (target.coreTitleTokens || []).filter(t => t.length >= 3);
+    const subTokens = (target.subTitleTokens || []).filter(t => t.length >= 3);
+    const coreHits = coreTokens.filter(t => combinedLower.includes(t.toLowerCase()));
+    const subHits = subTokens.filter(t => combinedLower.includes(t.toLowerCase()));
+
+    if (target.contentType === 'MUSIC_VIDEO' && subTokens.length > 0) {
+      // Must match track title tokens (not just unrelated page text or artist name alone)
+      const allSubMatched = subTokens.every(t => combinedLower.includes(t.toLowerCase()));
+      if (!allSubMatched && !(coreHits.length > 0 && subHits.length > 0)) {
+        return { relevant: false, score: 0 };
+      }
+    } else if (coreTokens.length > 0) {
+      const requiredCore = coreTokens.length >= 2 ? 2 : 1;
+      if (coreHits.length < requiredCore && subHits.length === 0) {
+        return { relevant: false, score: 0 };
+      }
+    } else {
+      const fallbackTokens = cleanQuery
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter(t => t.length >= 4);
+      if (fallbackTokens.length > 0 && !fallbackTokens.some(t => combinedLower.includes(t))) {
+        return { relevant: false, score: 0 };
+      }
+    }
+
+    const evaluation = CandidateResearchEngine.evaluateCandidateAgainstTarget({
+      candidate: {
+        discovered_title: trimmedText,
+        source_url: href,
+        media_url: href
+      },
+      reference: {
+        title: referenceTitle || cleanQuery
+      } as any
+    });
+
+    if (
+      evaluation.identity_relationship === 'UNRELATED_CONTENT' ||
+      evaluation.identity_relationship === 'INSUFFICIENT_METADATA' ||
+      evaluation.research_relevance_score < 0.45
+    ) {
+      return { relevant: false, score: evaluation.research_relevance_score };
+    }
+
+    return { relevant: true, score: evaluation.research_relevance_score };
+  }
+
   public async discover(
     query: string,
     options: { maxResults?: number; referenceTitle?: string; keywordCombinations?: string[]; seedSources?: string[] } = {}
@@ -258,6 +342,7 @@ export class SuspectedPiracyAdapter implements SourceAdapter {
         sourceCategory: this.sourceCategory,
         status: 'NO_RESULTS',
         candidatesFound: 0,
+        executedQueries: [],
         message: 'Empty search query.'
       };
       return [];
@@ -272,9 +357,14 @@ export class SuspectedPiracyAdapter implements SourceAdapter {
 
     const results: DiscoveredItem[] = [];
     const seenUrls = new Set<string>();
+    // Reserve at least half the candidate quota for actual search queries so seed homepages
+    // can never starve live search execution.
+    const maxSeedResults = Math.max(1, Math.floor(limit / 2));
+    let seedMatchesAdded = 0;
 
-    // Extract any public matching links from accessible seed pages without bypassing restrictions
+    // Extract ONLY genuinely target-matching links from accessible seed pages
     for (const probe of seedProbes) {
+      if (seedMatchesAdded >= maxSeedResults) break;
       if ((probe.crawlStatus === 'ACCESSIBLE' || probe.crawlStatus === 'REDIRECTED_ACCESSIBLE') && probe.html) {
         const anchorRegex = /<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
         let m: RegExpExecArray | null;
@@ -289,8 +379,13 @@ export class SuspectedPiracyAdapter implements SourceAdapter {
           }
           if (!href.startsWith('http://') && !href.startsWith('https://')) continue;
 
-          const rel = YouTubeAdapter.computeRelevanceScore(linkText, cleanQuery, options.referenceTitle);
-          if (rel < 0.25) continue;
+          const seedCheck = SuspectedPiracyAdapter.isRelevantSeedLink(
+            linkText,
+            href,
+            cleanQuery,
+            options.referenceTitle
+          );
+          if (!seedCheck.relevant) continue;
 
           const norm = href.toLowerCase();
           if (seenUrls.has(norm)) continue;
@@ -318,7 +413,7 @@ export class SuspectedPiracyAdapter implements SourceAdapter {
             suggestedType: cls.suggestedType,
             domain: itemDomain,
             isLive: href.toLowerCase().endsWith('.m3u8') || linkText.toLowerCase().includes('live'),
-            relevanceScore: rel,
+            relevanceScore: seedCheck.score,
             metadata: {
               seedSource: probe.seedUrl,
               finalSeedDomain: probe.finalDomain,
@@ -326,21 +421,35 @@ export class SuspectedPiracyAdapter implements SourceAdapter {
               crawlStatus: probe.crawlStatus
             }
           });
-          if (results.length >= limit) break;
+          seedMatchesAdded++;
+          if (seedMatchesAdded >= maxSeedResults) break;
         }
       }
     }
 
-    // 2. Execute live web searches across primary query and top expanded keyword combinations
+    // 2. Execute live web searches across content-appropriate query variations
+    const targetIdentity = CandidateResearchEngine.parseReferenceTargetIdentity(
+      { title: options.referenceTitle || cleanQuery },
+      cleanQuery
+    );
+    const baseSearchQueries = YouTubeAdapter.selectDiscoveryQueries(
+      cleanQuery,
+      options.keywordCombinations,
+      3
+    );
     const queriesToRun = Array.from(
-      new Set([
-        `${cleanQuery} free live stream watch online`,
-        ...(options.keywordCombinations || []).slice(0, 2)
-      ])
-    ).slice(0, 2);
+      new Set(
+        targetIdentity.contentType === 'LIVE_SPORTS'
+          ? [`${baseSearchQueries[0] || cleanQuery} free live stream watch online`, ...baseSearchQueries]
+          : baseSearchQueries
+      )
+    ).slice(0, 3);
 
     const actuallySearchedQueries: string[] = [];
     let lastProviderUsed = 'DuckDuckGo Live Web Search';
+    let lastSearchStatus: 'LIVE_OK' | 'NO_RESULTS' | 'BLOCKED' | 'RATE_LIMITED' | 'NETWORK_ERROR' = 'NO_RESULTS';
+    let lastHttpStatus: number | undefined;
+    let lastSearchError: string | undefined;
 
     const excludedOfficialDomains = new Set([
       'youtube.com', 'youtu.be', 'dailymotion.com', 'archive.org', 'vimeo.com',
@@ -354,6 +463,13 @@ export class SuspectedPiracyAdapter implements SourceAdapter {
       const searchResult = await WebCrawlerAdapter.searchLiveWeb(qStr, limit * 2);
       actuallySearchedQueries.push(qStr);
       lastProviderUsed = searchResult.providerUsed;
+      lastSearchStatus = searchResult.status;
+      lastHttpStatus = searchResult.httpStatus;
+      if (searchResult.error) lastSearchError = searchResult.error;
+
+      if (searchResult.status === 'BLOCKED' || searchResult.status === 'RATE_LIMITED') {
+        break;
+      }
 
       for (const item of searchResult.items) {
         const isExcluded = Array.from(excludedOfficialDomains).some(
@@ -367,7 +483,11 @@ export class SuspectedPiracyAdapter implements SourceAdapter {
         );
         if (genericCheck.isGenericTest) continue;
 
-        const relevance = YouTubeAdapter.computeRelevanceScore(item.title, cleanQuery, options.referenceTitle);
+        const relevance = YouTubeAdapter.computeRelevanceScore(
+          item.title,
+          qStr,
+          options.referenceTitle || cleanQuery
+        );
         if (relevance < 0.25) continue;
 
         const norm = item.url.toLowerCase();
@@ -413,15 +533,29 @@ export class SuspectedPiracyAdapter implements SourceAdapter {
       )
       .join('; ');
 
-    const hasGoogleCse = Boolean(process.env.GOOGLE_SEARCH_API_KEY && process.env.GOOGLE_SEARCH_CX);
+    const hasGoogleCse = Boolean(process.env.GOOGLE_SEARCH_API_KEY?.trim() && process.env.GOOGLE_SEARCH_CX?.trim());
+    let finalStatus: AdapterDiagnostic['status'];
+    if (results.length > 0) {
+      finalStatus = 'LIVE_OK';
+    } else if (lastSearchStatus === 'BLOCKED' || lastSearchStatus === 'RATE_LIMITED') {
+      finalStatus = lastSearchStatus;
+    } else if (lastSearchStatus === 'NETWORK_ERROR') {
+      finalStatus = 'NETWORK_ERROR';
+    } else {
+      finalStatus = hasGoogleCse ? 'NO_RESULTS' : 'REQUIRES_API_KEY';
+    }
+
     this.lastDiagnostic = {
       adapterId: this.id,
       adapterName: this.name,
       sourceCategory: this.sourceCategory,
-      status: results.length > 0 ? 'LIVE_OK' : (hasGoogleCse ? 'NO_RESULTS' : 'REQUIRES_API_KEY'),
+      status: finalStatus,
       candidatesFound: results.length,
       requiresCredentials: !hasGoogleCse && results.length === 0,
-      message: `Seeds probed (${seedSummary}). Searched ${actuallySearchedQueries.length} query variation(s) via ${lastProviderUsed}: discovered ${results.length} candidate(s).`
+      executedQueries: actuallySearchedQueries,
+      httpStatus: lastHttpStatus,
+      providerUsed: lastProviderUsed,
+      message: `Seeds probed (${seedSummary}; ${seedMatchesAdded} relevant seed link(s)). Searched ${actuallySearchedQueries.length} query variation(s) via ${lastProviderUsed} [${finalStatus}]: discovered ${results.length} candidate(s)${lastSearchError ? ` — ${lastSearchError}` : ''}.`
     };
 
     return results;

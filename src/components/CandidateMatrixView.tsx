@@ -49,7 +49,10 @@ export const CandidateMatrixView: React.FC<CandidateMatrixViewProps> = ({
 }) => {
   const [selectedCandidate, setSelectedCandidate] = useState<CandidateItem | null>(null);
   const [filterStatus, setFilterStatus] = useState<string>('ALL');
-  const [filterReferenceId, setFilterReferenceId] = useState<string>(initialReferenceId || '');
+  const [filterReferenceId, setFilterReferenceId] = useState<string>(
+    initialReferenceId || references[0]?.id || ''
+  );
+  const [userClearedRefFilter, setUserClearedRefFilter] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -58,10 +61,13 @@ export const CandidateMatrixView: React.FC<CandidateMatrixViewProps> = ({
   const [failedThumbnails, setFailedThumbnails] = useState<Record<string, boolean>>({});
 
   React.useEffect(() => {
-    if (initialReferenceId !== undefined) {
+    if (initialReferenceId) {
       setFilterReferenceId(initialReferenceId);
+      setUserClearedRefFilter(false);
+    } else if (!filterReferenceId && !userClearedRefFilter && references.length > 0) {
+      setFilterReferenceId(references[0].id);
     }
-  }, [initialReferenceId]);
+  }, [initialReferenceId, references]);
 
   React.useEffect(() => {
     if (selectedCandidate) {
@@ -159,7 +165,9 @@ export const CandidateMatrixView: React.FC<CandidateMatrixViewProps> = ({
 
     const rel = getIdentityRelationship(c);
     const research = c.candidate_research;
-    if (filterIdentity === 'STRONG_IDENTITY') {
+    if (filterIdentity === 'ALL') {
+      if (rel === 'UNRELATED_CONTENT') return false;
+    } else if (filterIdentity === 'STRONG_IDENTITY') {
       if (rel !== 'EXACT_TARGET_MATCH') return false;
     } else if (filterIdentity === 'POSSIBLE_MATCH') {
       if (
@@ -415,7 +423,10 @@ export const CandidateMatrixView: React.FC<CandidateMatrixViewProps> = ({
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
           <select
             value={filterReferenceId}
-            onChange={(e) => setFilterReferenceId(e.target.value)}
+            onChange={(e) => {
+              setFilterReferenceId(e.target.value);
+              setUserClearedRefFilter(!e.target.value);
+            }}
             className="px-2.5 py-1.5 bg-slate-900 border border-slate-800 rounded text-xs text-white focus:outline-none focus:border-cyan-400"
           >
             <option value="">All Reference Items</option>

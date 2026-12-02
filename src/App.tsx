@@ -3,7 +3,7 @@
  * Root Application Component
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Navbar } from './components/Navbar.js';
 import { OverviewView } from './components/OverviewView.js';
 import { ReferenceLibraryView } from './components/ReferenceLibraryView.js';
@@ -25,8 +25,18 @@ import {
   verifyCandidate,
   quickInspectUrl,
   loadForensicFixtureSuite,
-  clearAllData
+  clearAllData,
+  syncBackendSnapshotToBrowser,
+  restoreSnapshotSmart,
+  restoreReferenceMediaChunked
 } from './api.js';
+import {
+  loadSnapshotFromBrowser,
+  loadReferenceMediaBlob,
+  deleteReferenceMediaBlob,
+  clearBrowserVault,
+  requestPersistentStoragePermission
+} from './storage/browserPersistence.js';
 
 import { 
   SystemStats, 
@@ -40,70 +50,175 @@ export default function App() {
   const [currentTab, setCurrentTab] = useState<string>('overview');
   const [stats, setStats] = useState<SystemStats | null>(null);
   const [references, setReferences] = useState<ReferenceItem[]>([]);
+  const [referencesError, setReferencesError] = useState<string | null>(null);
+  const [referencesLoaded, setReferencesLoaded] = useState<boolean>(false);
+  const [isLoadingReferences, setIsLoadingReferences] = useState<boolean>(true);
   const [jobs, setJobs] = useState<DiscoveryJob[]>([]);
   const [candidates, setCandidates] = useState<CandidateItem[]>([]);
   const [evidenceRecords, setEvidenceRecords] = useState<EvidenceRecord[]>([]);
   const [selectedEvidence, setSelectedEvidence] = useState<EvidenceRecord | null>(null);
+  const selectedEvidenceRef = useRef<EvidenceRecord | null>(null);
+  selectedEvidenceRef.current = selectedEvidence;
 
   const [isLoading, setIsLoading] = useState(true);
   const [isLoadingSample, setIsLoadingSample] = useState(false);
   const [isRegisterModalOpen, setIsRegisterModalOpen] = useState(false);
   const [selectedReferenceFilter, setSelectedReferenceFilter] = useState<string>('');
   const [notification, setNotification] = useState<{ message: string; type: 'success' | 'info' | 'error' } | null>(null);
+  const rehydrationInFlightRef = useRef<boolean>(false);
 
   const showNotification = (message: string, type: 'success' | 'info' | 'error' = 'info') => {
     setNotification({ message, type });
     setTimeout(() => setNotification(null), 4000);
   };
 
+  const restoreMissingMediaBlobsForReferences = useCallback(async (refs: ReferenceItem[]): Promise<boolean> => {
+    let restoredAny = false;
+    for (const ref of refs) {
+      if (!ref?.id || ref.source_video_available) continue;
+      try {
+        const storedMedia = await loadReferenceMediaBlob(ref.id);
+        if (storedMedia?.blob && storedMedia.blob.size > 0) {
+          await restoreReferenceMediaChunked(ref.id, storedMedia.blob, storedMedia.fileName);
+          restoredAny = true;
+        }
+      } catch (err) {
+        console.warn(`[BrowserPersistence] Failed to restore media file for ${ref.id}:`, err);
+      }
+    }
+    return restoredAny;
+  }, []);
+
+  const loadReferencesWithRetry = useCallback(async (maxAttempts = 3): Promise<ReferenceItem[] | null> => {
+    setIsLoadingReferences(true);
+    let lastError: string | null = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const freshRefs = await fetchReferences();
+        if (!Array.isArray(freshRefs)) {
+          throw new Error('Unexpected response format while loading Reference Library from backend.');
+        }
+        setReferences(freshRefs);
+        setReferencesError(null);
+        setReferencesLoaded(true);
+        setIsLoadingReferences(false);
+        return freshRefs;
+      } catch (err: any) {
+        lastError = err?.message || 'Unable to retrieve references from backend SQLite database.';
+        if (attempt < maxAttempts) {
+          await new Promise(resolve => setTimeout(resolve, attempt * 1000));
+        }
+      }
+    }
+    setReferencesError(lastError || 'Unable to retrieve references from backend SQLite database.');
+    setIsLoadingReferences(false);
+    return null;
+  }, []);
+
   const loadAllData = useCallback(async () => {
     try {
-      const [s, r, j, c, e] = await Promise.all([
+      let [s, r, j, c, e] = await Promise.all([
         fetchStats().catch(() => null),
-        fetchReferences().catch(() => null),
+        loadReferencesWithRetry(3),
         fetchDiscoveryJobs().catch(() => null),
         fetchCandidates().catch(() => null),
         fetchEvidenceRecords().catch(() => null)
       ]);
+
+      // Transparent automatic rehydration: if the backend container reset to an empty
+      // ephemeral SQLite database, restore the user's saved references, fingerprints,
+      // evidence, and original uploaded media from browser-local IndexedDB storage.
+      if (Array.isArray(r) && r.length === 0 && !rehydrationInFlightRef.current) {
+        rehydrationInFlightRef.current = true;
+        try {
+          const savedVault = await loadSnapshotFromBrowser();
+          const savedRefCount = Number(
+            savedVault?.referenceCount ?? savedVault?.snapshot?.counts?.reference_items ?? 0
+          );
+          if (savedVault && !savedVault.explicitEmpty && savedRefCount > 0 && savedVault.snapshot) {
+            await restoreSnapshotSmart(savedVault.snapshot, { overwriteExisting: false });
+            const [s2, r2, j2, c2, e2] = await Promise.all([
+              fetchStats().catch(() => null),
+              fetchReferences().catch(() => null),
+              fetchDiscoveryJobs().catch(() => null),
+              fetchCandidates().catch(() => null),
+              fetchEvidenceRecords().catch(() => null)
+            ]);
+            if (Array.isArray(r2) && r2.length > 0) {
+              s = s2 ?? s;
+              r = r2;
+              j = j2 ?? j;
+              c = c2 ?? c;
+              e = e2 ?? e;
+              void (async () => {
+                const restoredMedia = await restoreMissingMediaBlobsForReferences(r2);
+                if (restoredMedia) {
+                  const [s3, r3] = await Promise.all([
+                    fetchStats().catch(() => null),
+                    fetchReferences().catch(() => null)
+                  ]);
+                  if (s3) setStats(s3);
+                  if (Array.isArray(r3)) setReferences(r3);
+                }
+                await syncBackendSnapshotToBrowser({ explicitEmpty: false }).catch(() => {});
+              })();
+            }
+          }
+        } catch (rehydrateErr) {
+          console.warn('[BrowserPersistence] Auto-rehydration skipped or incomplete:', rehydrateErr);
+        } finally {
+          rehydrationInFlightRef.current = false;
+        }
+      } else if (Array.isArray(r) && r.length > 0) {
+        // Keep browser vault fresh with latest backend state (audio fingerprints, candidates, evidence)
+        // and transparently restore any missing local upload files if needed.
+        const currentRefs = r;
+        void (async () => {
+          const repairedMedia = await restoreMissingMediaBlobsForReferences(currentRefs);
+          if (repairedMedia) {
+            const refreshed = await fetchReferences().catch(() => null);
+            if (Array.isArray(refreshed)) {
+              setReferences(refreshed);
+            }
+          }
+          await syncBackendSnapshotToBrowser({ explicitEmpty: false }).catch(() => {});
+        })();
+      }
+
       if (s) setStats(s);
       if (Array.isArray(r)) setReferences(r);
       if (Array.isArray(j)) setJobs(j);
       if (Array.isArray(c)) setCandidates(c);
       if (Array.isArray(e)) {
         setEvidenceRecords(e);
-        if (e.length > 0 && !selectedEvidence) {
+        if (e.length > 0 && !selectedEvidenceRef.current) {
           const preferred = e.find(item => item.id === 'ev_ts_youtube_fullcopy') || 
                             e.find(item => item.sample_pairs && item.sample_pairs.length > 0) || 
                             e[0];
           setSelectedEvidence(preferred);
         }
       }
-      // If backend was still restarting when page loaded, schedule a single automatic retry
-      if (r === null) {
-        setTimeout(() => {
-          fetchReferences().then(freshRefs => {
-            if (Array.isArray(freshRefs)) setReferences(freshRefs);
-          }).catch(() => {});
-        }, 1500);
-      }
     } catch (err) {
       console.error('Failed to load system state:', err);
     } finally {
       setIsLoading(false);
     }
-  }, [selectedEvidence]);
+  }, [loadReferencesWithRetry, restoreMissingMediaBlobsForReferences]);
 
   useEffect(() => {
+    void requestPersistentStoragePermission();
     loadAllData();
   }, [loadAllData]);
 
   useEffect(() => {
     if (currentTab === 'references') {
-      fetchReferences().then(freshRefs => {
-        if (Array.isArray(freshRefs)) setReferences(freshRefs);
-      }).catch(() => {});
+      loadReferencesWithRetry(2).then((fresh) => {
+        if (Array.isArray(fresh) && fresh.length > 0) {
+          void syncBackendSnapshotToBrowser({ explicitEmpty: false }).catch(() => {});
+        }
+      });
     }
-  }, [currentTab]);
+  }, [currentTab, loadReferencesWithRetry]);
 
   const handleLoadSampleSuite = async () => {
     setIsLoadingSample(true);
@@ -121,6 +236,7 @@ export default function App() {
   const handleResetDb = async () => {
     try {
       await clearAllData();
+      await clearBrowserVault().catch(() => {});
       setSelectedEvidence(null);
       showNotification('Database cleared to pristine empty state.', 'info');
       await loadAllData();
@@ -132,6 +248,11 @@ export default function App() {
   const handleDeleteReference = async (id: string) => {
     try {
       await deleteReference(id);
+      await deleteReferenceMediaBlob(id).catch(() => {});
+      const remaining = await fetchReferences().catch(() => null);
+      if (Array.isArray(remaining)) {
+        await syncBackendSnapshotToBrowser({ explicitEmpty: remaining.length === 0 }).catch(() => {});
+      }
       showNotification('Reference item deleted.', 'info');
       await loadAllData();
     } catch (err: any) {
@@ -257,6 +378,10 @@ export default function App() {
             {currentTab === 'references' && (
               <ReferenceLibraryView
                 references={references}
+                referencesError={referencesError}
+                referencesLoaded={referencesLoaded}
+                isLoadingReferences={isLoadingReferences}
+                onRetryLoad={() => { loadReferencesWithRetry(3); }}
                 onRefresh={loadAllData}
                 onDelete={handleDeleteReference}
                 onRegisterUpload={handleRegisterUpload}

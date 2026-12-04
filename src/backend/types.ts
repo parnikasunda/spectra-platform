@@ -3,6 +3,8 @@
  * Type Definitions & Domain Data Structures
  */
 
+import type { StandardizedCandidateMetadata } from './engine/adapters/types.js';
+
 export type AssetType = 'VOD_FEATURE' | 'EPISODIC' | 'LIVE_SPORTS' | 'COMMERCIAL' | 'TRAILER';
 
 export type ReferenceStatus =
@@ -438,6 +440,7 @@ export interface CandidateDiscoveryProvenance {
   matched_content_ids: string[];
   referring_pages: string[];
   discovered_timestamps: string[];
+  standardized_metadata?: StandardizedCandidateMetadata;
 }
 
 export interface DiscoverySourceRecord {
@@ -555,6 +558,7 @@ export interface CandidateItem {
   overall_assessment?: OverallAssessmentState;
   research_stage?: 'RESEARCHED' | 'AWAITING_RESEARCH' | 'REJECTED_UNRELATED';
   comparison_stage?: 'COMPARED' | 'QUEUED_FOR_COMPARISON' | 'DEFERRED_BY_LIMIT' | 'NOT_APPLICABLE';
+  standardized_metadata?: StandardizedCandidateMetadata;
 }
 
 export type DiscoveryPresetMode = 'STANDARD' | 'DEEP' | 'EXHAUSTIVE' | 'CUSTOM';

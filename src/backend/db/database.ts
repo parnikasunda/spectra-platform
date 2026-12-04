@@ -34,6 +34,10 @@ import {
 import { CandidateResearchEngine } from '../engine/candidateResearch.js';
 import { FingerprintEngine } from '../engine/fingerprint.js';
 import {
+  mergeStandardizedMetadata,
+  normalizeStandardizedMetadata
+} from '../engine/adapters/types.js';
+import {
   DbMutationEvent,
   SPECTRA_TABLES_IN_ORDER,
   SpectraTableName,
@@ -2795,12 +2799,32 @@ export class ArgusDatabase implements SqliteBridge {
 
   // --- Candidates ---
   private buildInitialProvenance(cand: CandidateItem): CandidateDiscoveryProvenance {
+    const normalizedStd = cand.standardized_metadata
+      ? normalizeStandardizedMetadata(cand.standardized_metadata)
+      : undefined;
+    const validStd = normalizedStd && Object.keys(normalizedStd).length > 0 ? normalizedStd : undefined;
+
     if (cand.discovery_provenance) {
-      return cand.discovery_provenance;
+      const mergedStd =
+        cand.discovery_provenance.standardized_metadata || validStd
+          ? mergeStandardizedMetadata(cand.discovery_provenance.standardized_metadata, validStd)
+          : undefined;
+      return {
+        ...cand.discovery_provenance,
+        ...(mergedStd && Object.keys(mergedStd).length > 0 ? { standardized_metadata: mergedStd } : {})
+      };
     }
     if (cand.discovery_provenance_json) {
       try {
-        return JSON.parse(cand.discovery_provenance_json);
+        const parsed = JSON.parse(cand.discovery_provenance_json) as CandidateDiscoveryProvenance;
+        const mergedStd =
+          parsed.standardized_metadata || validStd
+            ? mergeStandardizedMetadata(parsed.standardized_metadata, validStd)
+            : undefined;
+        return {
+          ...parsed,
+          ...(mergedStd && Object.keys(mergedStd).length > 0 ? { standardized_metadata: mergedStd } : {})
+        };
       } catch {}
     }
     const sourceTypes = (cand.source_type || 'title_search')
@@ -2825,7 +2849,8 @@ export class ArgusDatabase implements SqliteBridge {
       match_methods: Array.from(new Set(matchMethods.length ? matchMethods : ['title_match'])),
       matched_content_ids: Array.from(new Set(matchedContentIds)),
       referring_pages: Array.from(new Set(referringPages)),
-      discovered_timestamps: [cand.discovered_at]
+      discovered_timestamps: [cand.discovered_at],
+      ...(validStd ? { standardized_metadata: validStd } : {})
     };
   }
 
@@ -2871,6 +2896,11 @@ export class ArgusDatabase implements SqliteBridge {
       const existingProv = this.buildInitialProvenance(existing as CandidateItem);
       const incomingProv = this.buildInitialProvenance(cand);
 
+      const mergedStdMeta =
+        existingProv.standardized_metadata || incomingProv.standardized_metadata
+          ? mergeStandardizedMetadata(existingProv.standardized_metadata, incomingProv.standardized_metadata)
+          : undefined;
+
       const mergedProv: CandidateDiscoveryProvenance = {
         source_types: Array.from(new Set([...existingProv.source_types, ...incomingProv.source_types])),
         source_urls: Array.from(new Set([...existingProv.source_urls, ...incomingProv.source_urls])),
@@ -2878,7 +2908,8 @@ export class ArgusDatabase implements SqliteBridge {
         match_methods: Array.from(new Set([...existingProv.match_methods, ...incomingProv.match_methods])),
         matched_content_ids: Array.from(new Set([...existingProv.matched_content_ids, ...incomingProv.matched_content_ids])),
         referring_pages: Array.from(new Set([...existingProv.referring_pages, ...incomingProv.referring_pages])),
-        discovered_timestamps: Array.from(new Set([...existingProv.discovered_timestamps, ...incomingProv.discovered_timestamps]))
+        discovered_timestamps: Array.from(new Set([...existingProv.discovered_timestamps, ...incomingProv.discovered_timestamps])),
+        ...(mergedStdMeta && Object.keys(mergedStdMeta).length > 0 ? { standardized_metadata: mergedStdMeta } : {})
       };
 
       const mergedOriginalUrl = existing.original_url || cand.original_url || cand.source_url;
@@ -2889,15 +2920,53 @@ export class ArgusDatabase implements SqliteBridge {
       const mergedReferenceId = existing.reference_id || cand.reference_id || cand.matched_content_id || null;
       const mergedMediaUrl = existing.media_url || cand.media_url || null;
 
+      // Conservatively backfill missing technical metadata without overwriting valid existing values
+      const existingDur = typeof existing.media_duration_sec === 'number' && Number.isFinite(existing.media_duration_sec) && existing.media_duration_sec > 0
+        ? existing.media_duration_sec
+        : null;
+      const incomingDurCandidate = cand.media_duration_sec ?? mergedStdMeta?.durationSec;
+      const incomingDur = typeof incomingDurCandidate === 'number' && Number.isFinite(incomingDurCandidate) && incomingDurCandidate > 0
+        ? incomingDurCandidate
+        : null;
+      const mergedDurationSec = existingDur ?? incomingDur;
+
+      const existingRes = typeof existing.media_resolution === 'string' && existing.media_resolution.trim()
+        ? existing.media_resolution.trim()
+        : null;
+      const incomingResCandidate = cand.media_resolution || mergedStdMeta?.resolution;
+      const incomingRes = typeof incomingResCandidate === 'string' && incomingResCandidate.trim()
+        ? incomingResCandidate.trim()
+        : null;
+      const mergedResolution = existingRes ?? incomingRes;
+
+      const existingThumb = typeof existing.thumbnail_url === 'string' && existing.thumbnail_url.trim()
+        ? existing.thumbnail_url.trim()
+        : null;
+      const incomingThumbCandidate = cand.thumbnail_url || mergedStdMeta?.thumbnailUrl;
+      const incomingThumb = typeof incomingThumbCandidate === 'string' && incomingThumbCandidate.trim()
+        ? incomingThumbCandidate.trim()
+        : null;
+      const mergedThumb = existingThumb ?? incomingThumb;
+
+      const mergedIsLive = Boolean(existing.is_live_stream) || Boolean(cand.is_live_stream) || mergedStdMeta?.isLive === true ? 1 : 0;
+      const mergedFinalUrl = existing.final_url || cand.final_url || null;
+      const mergedFinalDomain = existing.final_domain || cand.final_domain || null;
+
       this.db.prepare(`
         UPDATE candidates
         SET duplicate_count = ?,
             matched_keywords = COALESCE(NULLIF(?, ''), matched_keywords),
             referring_page = COALESCE(NULLIF(?, ''), referring_page),
             original_url = COALESCE(original_url, ?),
+            final_url = COALESCE(NULLIF(final_url, ''), ?),
+            final_domain = COALESCE(NULLIF(final_domain, ''), ?),
             reference_id = COALESCE(reference_id, ?),
             matched_content_id = COALESCE(matched_content_id, ?),
             media_url = COALESCE(media_url, ?),
+            media_resolution = ?,
+            media_duration_sec = ?,
+            thumbnail_url = ?,
+            is_live_stream = ?,
             source_type = ?,
             match_method = ?,
             discovery_provenance_json = ?,
@@ -2912,9 +2981,15 @@ export class ArgusDatabase implements SqliteBridge {
         mergedKeywords,
         mergedReferring,
         mergedOriginalUrl,
+        mergedFinalUrl,
+        mergedFinalDomain,
         mergedReferenceId,
         mergedMatchedContentId,
         mergedMediaUrl,
+        mergedResolution,
+        mergedDurationSec,
+        mergedThumb,
+        mergedIsLive,
         mergedSourceType,
         mergedMatchMethod,
         JSON.stringify(mergedProv),
@@ -2933,6 +3008,15 @@ export class ArgusDatabase implements SqliteBridge {
     const sourceTypeVal = initialProv.source_types.join(', ');
     const matchMethodVal = initialProv.match_methods.join(', ');
     const matchedContentIdVal = cand.matched_content_id || cand.reference_id || null;
+    const initStd = initialProv.standardized_metadata;
+    const insertDuration =
+      typeof (cand.media_duration_sec ?? initStd?.durationSec) === 'number' &&
+      Number.isFinite(cand.media_duration_sec ?? initStd?.durationSec) &&
+      (cand.media_duration_sec ?? initStd?.durationSec)! > 0
+        ? (cand.media_duration_sec ?? initStd?.durationSec)!
+        : null;
+    const insertResolution = (cand.media_resolution || initStd?.resolution || '').trim() || null;
+    const insertThumb = (cand.thumbnail_url || initStd?.thumbnailUrl || '').trim() || null;
 
     const stmt = this.db.prepare(`
       INSERT INTO candidates (
@@ -2941,11 +3025,11 @@ export class ArgusDatabase implements SqliteBridge {
         discovery_provider, source_category, asset_kind, discovered_at, pipeline_status, reachability_code,
         reachability_latency_ms, media_type, media_resolution, media_duration_sec,
         is_live_stream, drm_scheme, raw_headers_json, verification_logs, last_inspected_at,
-        media_url, canonical_url, platform, acquisition_status, frame_evidence,
+        media_url, canonical_url, platform, acquisition_status, frame_evidence, thumbnail_url,
         original_url, final_url, final_domain, referring_page, matched_keywords, crawl_status, duplicate_count, candidate_classification,
         research_relevance_score, identity_relationship, detected_identity_json, research_stage, comparison_stage
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
     `);
     stmt.run(
@@ -2967,9 +3051,9 @@ export class ArgusDatabase implements SqliteBridge {
       cand.reachability_code ?? 0,
       cand.reachability_latency_ms ?? 0,
       cand.media_type || 'MP4',
-      cand.media_resolution || null,
-      cand.media_duration_sec || null,
-      cand.is_live_stream ? 1 : 0,
+      insertResolution,
+      insertDuration,
+      cand.is_live_stream || initStd?.isLive === true ? 1 : 0,
       cand.drm_scheme || null,
       cand.raw_headers_json || null,
       cand.verification_logs || null,
@@ -2979,6 +3063,7 @@ export class ArgusDatabase implements SqliteBridge {
       cand.platform || null,
       cand.acquisition_status || null,
       cand.frame_evidence || null,
+      insertThumb,
       cand.original_url || cand.source_url,
       cand.final_url || null,
       cand.final_domain || cand.domain || 'unknown',
@@ -3143,6 +3228,20 @@ export class ArgusDatabase implements SqliteBridge {
     if (updates.discovery_provenance_json !== undefined) {
       fields.push('discovery_provenance_json = ?');
       values.push(updates.discovery_provenance_json);
+    } else if (updates.standardized_metadata !== undefined) {
+      const normalizedUpdateStd = normalizeStandardizedMetadata(updates.standardized_metadata);
+      if (Object.keys(normalizedUpdateStd).length > 0) {
+        const curRow = this.db.prepare(`SELECT * FROM candidates WHERE id = ?`).get(id) as any;
+        if (curRow) {
+          const curProv = this.buildInitialProvenance(curRow as CandidateItem);
+          const mergedStd = mergeStandardizedMetadata(curProv.standardized_metadata, normalizedUpdateStd);
+          if (Object.keys(mergedStd).length > 0) {
+            curProv.standardized_metadata = mergedStd;
+            fields.push('discovery_provenance_json = ?');
+            values.push(JSON.stringify(curProv));
+          }
+        }
+      }
     }
     if (updates.research_relevance_score !== undefined) {
       fields.push('research_relevance_score = ?');
@@ -3273,6 +3372,7 @@ export class ArgusDatabase implements SqliteBridge {
       source_type: row.source_type || (parsedProvenance?.source_types?.join(', ')) || 'title_search',
       match_method: row.match_method || (parsedProvenance?.match_methods?.join(', ')) || 'title_match',
       discovery_provenance: parsedProvenance,
+      standardized_metadata: parsedProvenance?.standardized_metadata,
       original_url: row.original_url || row.source_url,
       final_url: row.final_url || row.canonical_url || row.source_url,
       final_domain: row.final_domain || row.domain,

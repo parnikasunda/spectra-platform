@@ -16,7 +16,7 @@ import { FingerprintEngine } from './fingerprint.js';
 import { AudioPipeline } from './audioPipeline.js';
 import { CandidateResearchEngine } from './candidateResearch.js';
 import { DomainIntelligenceEngine } from './domainIntelligence.js';
-import { AdapterRegistry, YouTubeAdapter } from './adapters/index.js';
+import { AdapterRegistry, YouTubeAdapter, mergeStandardizedMetadata } from './adapters/index.js';
 import {
   CandidateItem,
   EvidenceRecord,
@@ -73,13 +73,22 @@ export class VerifierEngine {
       logs.push(l);
     }
 
+    const mergedStandardizedMeta =
+      candidate.standardized_metadata || probeResult.standardizedMetadata
+        ? mergeStandardizedMetadata(candidate.standardized_metadata, probeResult.standardizedMetadata)
+        : undefined;
+    const effectiveStandardizedMeta =
+      mergedStandardizedMeta && Object.keys(mergedStandardizedMeta).length > 0
+        ? mergedStandardizedMeta
+        : undefined;
+
     let pipelineStatus: PipelineStatus = probeResult.pipelineStatus;
     const reachabilityCode = probeResult.httpStatus;
     const latencyMs = probeResult.latencyMs;
     const mediaType: any = probeResult.mediaType || candidate.media_type || 'UNKNOWN';
-    const mediaResolution = probeResult.resolution || candidate.media_resolution;
-    const mediaDuration = probeResult.durationSec || candidate.media_duration_sec;
-    const isLive = candidate.is_live_stream || mediaType === 'HLS_M3U8';
+    const mediaResolution = probeResult.resolution || candidate.media_resolution || effectiveStandardizedMeta?.resolution;
+    const mediaDuration = probeResult.durationSec || candidate.media_duration_sec || effectiveStandardizedMeta?.durationSec;
+    const isLive = candidate.is_live_stream || effectiveStandardizedMeta?.isLive === true || mediaType === 'HLS_M3U8';
     const rawHeaders: Record<string, string> = probeResult.headers || {};
     const drmScheme: string | undefined = probeResult.drmScheme;
     const platformName = probeResult.platform || candidate.platform || candidate.domain;
@@ -137,7 +146,8 @@ export class VerifierEngine {
           platform: platformName
         },
         reference,
-        verifiedPageTitle: probeResult.pageTitle
+        verifiedPageTitle: probeResult.pageTitle,
+        standardizedMetadata: effectiveStandardizedMeta
       });
 
       db.updateCandidateVerification(candidate.id, {
@@ -157,6 +167,7 @@ export class VerifierEngine {
         research_relevance_score: nonAcqResearch.research_relevance_score,
         identity_relationship: nonAcqResearch.identity_relationship,
         detected_identity_json: JSON.stringify(nonAcqResearch),
+        standardized_metadata: effectiveStandardizedMeta,
         verification_logs: logs.join('\n'),
         last_inspected_at: new Date().toISOString()
       });
@@ -190,8 +201,9 @@ export class VerifierEngine {
       },
       reference,
       verifiedPageTitle: verifiedTitle,
-      pageDescription: webResearchSignals?.description,
-      structuredMetadata: webResearchSignals?.structuredMetadata
+      pageDescription: webResearchSignals?.description || effectiveStandardizedMeta?.description,
+      webpageMetadata: webResearchSignals,
+      standardizedMetadata: effectiveStandardizedMeta
     });
 
     if (reference) {
@@ -285,6 +297,7 @@ export class VerifierEngine {
         research_relevance_score: candidateResearchEval.research_relevance_score,
         identity_relationship: candidateResearchEval.identity_relationship,
         detected_identity_json: JSON.stringify(candidateResearchEval),
+        standardized_metadata: effectiveStandardizedMeta,
         verification_logs: logs.join('\n'),
         last_inspected_at: new Date().toISOString()
       });
@@ -394,6 +407,7 @@ export class VerifierEngine {
         research_relevance_score: candidateResearchEval.research_relevance_score,
         identity_relationship: candidateResearchEval.identity_relationship,
         detected_identity_json: JSON.stringify(candidateResearchEval),
+        standardized_metadata: effectiveStandardizedMeta,
         verification_logs: logs.join('\n'),
         last_inspected_at: new Date().toISOString()
       });
@@ -709,7 +723,8 @@ export class VerifierEngine {
     if (candidate.discovery_provenance) {
       const prov = {
         ...candidate.discovery_provenance,
-        match_methods: Array.from(new Set([...(candidate.discovery_provenance.match_methods || []), ...existingMethods]))
+        match_methods: Array.from(new Set([...(candidate.discovery_provenance.match_methods || []), ...existingMethods])),
+        ...(effectiveStandardizedMeta ? { standardized_metadata: effectiveStandardizedMeta } : {})
       };
       updatedProvJson = JSON.stringify(prov);
     }
@@ -727,6 +742,7 @@ export class VerifierEngine {
       match_method: updatedMatchMethod,
       matched_content_id: overallAssessmentState === 'MATCH_FOUND' ? (refId || candidate.matched_content_id) : candidate.matched_content_id,
       discovery_provenance_json: updatedProvJson,
+      standardized_metadata: effectiveStandardizedMeta,
       thumbnail_url: firstCapturedThumb,
       frame_evidence: JSON.stringify(capturedFrames),
       visual_similarity_score: visualSimScore,

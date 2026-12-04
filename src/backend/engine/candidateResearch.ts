@@ -21,6 +21,10 @@ import {
   IdentityRelationship,
   ReferenceItem
 } from '../types.js';
+import {
+  StandardizedCandidateMetadata,
+  normalizeStandardizedMetadata
+} from './adapters/types.js';
 
 export type RelevancePriorityTier =
   | 'TIER_1_HIGH_PRIORITY_REUPLOAD'
@@ -1223,18 +1227,62 @@ export class CandidateResearchEngine {
     pageDescription?: string;
     structuredMetadata?: Record<string, any>;
     webpageMetadata?: WebpageResearchMetadata | null;
+    standardizedMetadata?: StandardizedCandidateMetadata | null;
   }): CandidateResearchEvaluation {
-    const { candidate, reference, verifiedPageTitle } = params;
+    const { reference, verifiedPageTitle } = params;
+    // Normalize optional standardizedMetadata while strictly excluding discovery provenance
+    // (searchQuery, providerName, seedSource, discoveryRank, etc.) from all scoring signals.
+    const stdMeta = params.standardizedMetadata
+      ? normalizeStandardizedMetadata(params.standardizedMetadata)
+      : null;
+
+    const candidate: Partial<CandidateItem> & { source_url: string; discovered_title: string; domain?: string } =
+      stdMeta && (
+        (params.candidate.media_duration_sec === undefined && stdMeta.durationSec !== undefined) ||
+        (params.candidate.is_live_stream === undefined && stdMeta.isLive !== undefined)
+      )
+        ? {
+            ...params.candidate,
+            media_duration_sec: params.candidate.media_duration_sec ?? stdMeta.durationSec,
+            is_live_stream: params.candidate.is_live_stream ?? stdMeta.isLive
+          }
+        : params.candidate;
+
+    const effectivePageDescription = params.pageDescription || stdMeta?.description;
+    const effectiveStructuredMetadata: Record<string, any> | undefined =
+      params.structuredMetadata || stdMeta
+        ? {
+            ...(stdMeta?.canonicalTitle ? { name: stdMeta.canonicalTitle } : {}),
+            ...(stdMeta?.uploader ? { uploader: stdMeta.uploader } : {}),
+            ...(stdMeta?.contentHints?.seriesTitle ? { partOfSeries: stdMeta.contentHints.seriesTitle } : {}),
+            ...(stdMeta?.contentHints?.seasonNumber !== undefined ? { seasonNumber: stdMeta.contentHints.seasonNumber } : {}),
+            ...(stdMeta?.contentHints?.episodeNumber !== undefined ? { episodeNumber: stdMeta.contentHints.episodeNumber } : {}),
+            ...(stdMeta?.releaseYear !== undefined ? { releaseYear: stdMeta.releaseYear } : {}),
+            ...(params.structuredMetadata || {})
+          }
+        : undefined;
+
+    const hasStdWebpageFields = Boolean(
+      effectivePageDescription ||
+      effectiveStructuredMetadata?.name ||
+      effectiveStructuredMetadata?.headline ||
+      effectiveStructuredMetadata?.partOfSeries ||
+      effectiveStructuredMetadata?.seasonNumber !== undefined ||
+      effectiveStructuredMetadata?.episodeNumber !== undefined ||
+      effectiveStructuredMetadata?.releaseYear !== undefined
+    );
+
     const webpageMetadata: WebpageResearchMetadata | null =
       params.webpageMetadata ||
-      (params.pageDescription || params.structuredMetadata
+      (hasStdWebpageFields
         ? {
             fetchedAt: Date.now(),
-            description: params.pageDescription,
-            jsonLdTitle: params.structuredMetadata?.name || params.structuredMetadata?.headline,
-            jsonLdSeriesName: params.structuredMetadata?.partOfSeries,
-            jsonLdSeasonNumber: params.structuredMetadata?.seasonNumber,
-            jsonLdEpisodeNumber: params.structuredMetadata?.episodeNumber,
+            description: effectivePageDescription,
+            jsonLdTitle: effectiveStructuredMetadata?.name || effectiveStructuredMetadata?.headline,
+            jsonLdSeriesName: effectiveStructuredMetadata?.partOfSeries,
+            jsonLdSeasonNumber: effectiveStructuredMetadata?.seasonNumber,
+            jsonLdEpisodeNumber: effectiveStructuredMetadata?.episodeNumber,
+            jsonLdReleaseYear: effectiveStructuredMetadata?.releaseYear,
             discoveredIdentifiers: []
           }
         : null);
@@ -1253,8 +1301,9 @@ export class CandidateResearchEngine {
       ''
     ).trim();
 
-    // Exclude candidate.referring_page from scoring signals (search query URLs/labels must never
-    // inflate candidate identity or relevance; referring_page is preserved in corroboratingSources).
+    // Exclude candidate.referring_page and standardizedMetadata.provenance from scoring signals
+    // (search query URLs/labels must never inflate candidate identity or relevance;
+    // referring_page is preserved in corroboratingSources).
     const urlSignals = [
       candidate.source_url,
       candidate.final_url,
@@ -1276,11 +1325,11 @@ export class CandidateResearchEngine {
       .filter(Boolean)
       .join(' ');
 
-    const descriptionText = (webpageMetadata?.description || params.pageDescription || '').trim();
+    const descriptionText = (webpageMetadata?.description || effectivePageDescription || '').trim();
     const channelOrUploaderText = [
-      params.structuredMetadata?.author,
-      params.structuredMetadata?.channelName,
-      params.structuredMetadata?.uploader,
+      effectiveStructuredMetadata?.author,
+      effectiveStructuredMetadata?.channelName,
+      effectiveStructuredMetadata?.uploader,
       (candidate as any).uploader,
       (candidate as any).channel
     ]

@@ -22,7 +22,13 @@ import { FingerprintEngine } from './fingerprint.js';
 import { CandidateResearchEngine } from './candidateResearch.js';
 import { SearchCoverageEngine } from './searchCoverage.js';
 import { DomainIntelligenceEngine } from './domainIntelligence.js';
-import { AdapterRegistry, SuspectedPiracyAdapter, O2TvSeriesAdapter, DiscoveredItem } from './adapters/index.js';
+import {
+  AdapterRegistry,
+  SuspectedPiracyAdapter,
+  O2TvSeriesAdapter,
+  DiscoveredItem,
+  mergeStandardizedMetadata
+} from './adapters/index.js';
 
 export interface DiscoverySweepParams {
   jobName: string;
@@ -467,10 +473,19 @@ export class DiscoveryEngine {
       const o2tvTelemetry = AdapterRegistry.getO2TvSeriesAdapter().getLastTelemetry();
 
       // Step 1c: Deduplicate across all sources BEFORE counting unique candidates toward requestedMax
-      const deduplicatedRawMap = new Map<string, DiscoveredItem>();
+      const byExactKey = new Map<string, DiscoveredItem>();
+      const byUrlNoMedia = new Map<string, DiscoveredItem>();
+      const byUrlAny = new Map<string, DiscoveredItem>();
+      const deduplicatedRawItems: DiscoveredItem[] = [];
       let inMemoryDuplicatesMerged = 0;
 
-      for (const item of rawDiscovered) {
+      for (const rawItem of rawDiscovered) {
+        const item: DiscoveredItem = { ...rawItem };
+        const extractedStd = AdapterRegistry.extractStandardizedMetadataFromItem(item);
+        if (Object.keys(extractedStd).length > 0) {
+          item.standardizedMetadata = extractedStd;
+        }
+
         if (params.filterDomain && !item.domain.toLowerCase().includes(params.filterDomain.toLowerCase())) {
           continue;
         }
@@ -479,10 +494,26 @@ export class DiscoveryEngine {
         if (referenceSourceUrl && normalizedUrl.toLowerCase() === referenceSourceUrl && !normalizedMediaUrl) {
           continue;
         }
-        const dedupKey = `${normalizedUrl.toLowerCase()}||${normalizedMediaUrl.toLowerCase()}`;
-        const existingItem = deduplicatedRawMap.get(dedupKey);
+        const normUrlLower = normalizedUrl.toLowerCase();
+        const normMediaLower = normalizedMediaUrl.toLowerCase();
+        const dedupKey = `${normUrlLower}||${normMediaLower}`;
+
+        let existingItem = byExactKey.get(dedupKey);
+        if (!existingItem && normMediaLower) {
+          existingItem = byUrlNoMedia.get(normUrlLower);
+        } else if (!existingItem && !normMediaLower) {
+          existingItem = byUrlAny.get(normUrlLower);
+        }
+
         if (!existingItem) {
-          deduplicatedRawMap.set(dedupKey, item);
+          byExactKey.set(dedupKey, item);
+          if (!normMediaLower) {
+            byUrlNoMedia.set(normUrlLower, item);
+          }
+          if (!byUrlAny.has(normUrlLower)) {
+            byUrlAny.set(normUrlLower, item);
+          }
+          deduplicatedRawItems.push(item);
         } else {
           inMemoryDuplicatesMerged++;
           existingItem.matchedKeywords = Array.from(
@@ -509,8 +540,42 @@ export class DiscoveryEngine {
                 : `${existingItem.referringPage}, ${item.referringPage}`
               : item.referringPage;
           }
+          if (!existingItem.mediaUrl && item.mediaUrl) {
+            existingItem.mediaUrl = item.mediaUrl;
+            byUrlNoMedia.delete(normUrlLower);
+            byExactKey.set(`${normUrlLower}||${normMediaLower}`, existingItem);
+          }
+          if (!existingItem.finalUrl && item.finalUrl) {
+            existingItem.finalUrl = item.finalUrl;
+          }
+          if (!existingItem.finalDomain && item.finalDomain) {
+            existingItem.finalDomain = item.finalDomain;
+          }
+          if (item.isLive === true) {
+            existingItem.isLive = true;
+          } else if (existingItem.isLive === undefined && item.isLive === false) {
+            existingItem.isLive = false;
+          }
+          if ((!existingItem.title || /^https?:\/\//i.test(existingItem.title.trim())) && item.title && !/^https?:\/\//i.test(item.title.trim())) {
+            existingItem.title = item.title;
+          }
+          if (existingItem.standardizedMetadata || item.standardizedMetadata) {
+            const mergedStd = mergeStandardizedMetadata(existingItem.standardizedMetadata, item.standardizedMetadata);
+            if (Object.keys(mergedStd).length > 0) {
+              existingItem.standardizedMetadata = mergedStd;
+            }
+          }
           if (item.metadata) {
-            existingItem.metadata = { ...(existingItem.metadata || {}), ...item.metadata };
+            const mergedLegacy: Record<string, any> = { ...(existingItem.metadata || {}) };
+            for (const [k, v] of Object.entries(item.metadata)) {
+              const cur = mergedLegacy[k];
+              const curEmpty = cur === undefined || cur === null || (typeof cur === 'string' && cur.trim() === '');
+              const incomingValid = v !== undefined && v !== null && !(typeof v === 'string' && v.trim() === '');
+              if (curEmpty && incomingValid) {
+                mergedLegacy[k] = v;
+              }
+            }
+            existingItem.metadata = mergedLegacy;
           }
         }
       }
@@ -533,7 +598,7 @@ export class DiscoveryEngine {
         preliminaryEval: ReturnType<typeof CandidateResearchEngine.evaluateCandidateAgainstTarget>;
       }> = [];
 
-      for (const item of Array.from(deduplicatedRawMap.values())) {
+      for (const item of deduplicatedRawItems) {
         const { normalizedUrl, domain } = this.normalizeUrl(item.url);
         const normalizedMediaUrl = item.mediaUrl ? this.normalizeUrl(item.mediaUrl).normalizedUrl : undefined;
 
@@ -558,6 +623,9 @@ export class DiscoveryEngine {
         const sourceTypeVal = item.sourceType || (item.metadata?.configuredSource || item.metadata?.seedSource ? 'configured_website' : 'title_search');
         const matchMethodVal = item.matchMethod || (normalizedMediaUrl ? 'title_match, direct_media_link' : 'title_match');
         const matchedContentIdVal = item.matchedContentId || params.targetReferenceId;
+        const stdMeta = item.standardizedMetadata && Object.keys(item.standardizedMetadata).length > 0
+          ? item.standardizedMetadata
+          : undefined;
 
         const candidate: CandidateItem = {
           id: `cand_${Date.now()}_${Math.random().toString(36).substring(7)}`,
@@ -589,7 +657,11 @@ export class DiscoveryEngine {
           reachability_code: 0,
           reachability_latency_ms: 0,
           media_type: item.suggestedType || 'UNKNOWN',
-          is_live_stream: item.isLive || false,
+          media_resolution: stdMeta?.resolution,
+          media_duration_sec: stdMeta?.durationSec,
+          thumbnail_url: stdMeta?.thumbnailUrl,
+          is_live_stream: stdMeta?.isLive ?? item.isLive ?? false,
+          standardized_metadata: stdMeta,
           verification_logs: `[Discovery] Unified sweep via ${sourceTypeVal} (${item.platform || item.sourceCategory}, domain=${domain}). Source URL: ${normalizedUrl}${normalizedMediaUrl ? ` | Media URL: ${normalizedMediaUrl}` : ''}. Match method: ${matchMethodVal}. Matched keywords: "${matchedKeywordsStr}". Referring source: ${item.referringPage || 'Live Index'}.`
         };
 
@@ -597,7 +669,8 @@ export class DiscoveryEngine {
           candidate,
           reference: targetRef,
           fallbackQuery: effectiveKeywords,
-          pageDescription: item.metadata?.descriptionSnippet || item.metadata?.description || undefined
+          pageDescription: stdMeta?.description || item.metadata?.descriptionSnippet || item.metadata?.description || undefined,
+          standardizedMetadata: stdMeta
         });
 
         const genericTestCheck = CandidateResearchEngine.isGenericPlatformTestVideo(
@@ -1162,7 +1235,8 @@ export class DiscoveryEngine {
         const evalRes = CandidateResearchEngine.evaluateCandidateAgainstTarget({
           candidate: cand,
           reference: targetRef,
-          webpageMetadata: webpageMeta
+          webpageMetadata: webpageMeta,
+          standardizedMetadata: cand.standardized_metadata
         });
 
         db.updateCandidateVerification(cand.id, {

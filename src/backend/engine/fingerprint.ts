@@ -76,6 +76,7 @@ export interface ExtractedFrame {
   thumbnail_data?: string; // base64 Data URI
   thumbnail_path?: string; // accessible path or URL
   thumbnail_url?: string;  // web-accessible /thumbnails/... route
+  frame_source_kind?: 'DECODED_VIDEO_FRAME' | 'STATIC_PREVIEW_IMAGE' | 'FILMSTRIP_TILE';
 }
 
 /**
@@ -1186,6 +1187,8 @@ export class FingerprintEngine {
 
         let samplingPlan: SamplingPlan | null = null;
         let ffmpegInputSource = resolvedInput;
+        let extractedFrameSourceKind: 'DECODED_VIDEO_FRAME' | 'STATIC_PREVIEW_IMAGE' | 'FILMSTRIP_TILE' =
+          'DECODED_VIDEO_FRAME';
 
         if (!isCandidate && (ytVideoId || dmMatch)) {
           const webpageErr: any = new Error(
@@ -1196,6 +1199,7 @@ export class FingerprintEngine {
         }
 
         if (ytVideoId) {
+          extractedFrameSourceKind = 'STATIC_PREVIEW_IMAGE';
           // Acquire published YouTube video frames for this candidate video ID and decode via FFmpeg
           const variants = ['1.jpg', '2.jpg', '3.jpg', '0.jpg', 'maxresdefault.jpg', 'hq720.jpg', 'sddefault.jpg', 'hqdefault.jpg'];
           const seenSha = new Set<string>();
@@ -1250,6 +1254,7 @@ export class FingerprintEngine {
             throw ytErr;
           }
         } else if (dmMatch) {
+          extractedFrameSourceKind = 'STATIC_PREVIEW_IMAGE';
           // Acquire published Dailymotion video keyframes from player metadata API
           const dmId = dmMatch[1];
           const metaRes = await fetch(`https://www.dailymotion.com/player/metadata/video/${dmId}`);
@@ -1265,6 +1270,7 @@ export class FingerprintEngine {
               }
             }
             if (typeof meta.filmstrip_url === 'string') {
+              extractedFrameSourceKind = 'FILMSTRIP_TILE';
               thumbUrls.push(meta.filmstrip_url);
             }
 
@@ -1800,7 +1806,8 @@ export class FingerprintEngine {
               avg_luminance,
               thumbnail_data,
               thumbnail_path: webRoute,
-              thumbnail_url: webRoute
+              thumbnail_url: webRoute,
+              frame_source_kind: extractedFrameSourceKind
             };
 
             frames.push(extractedFrame);
@@ -2941,28 +2948,46 @@ export class FingerprintEngine {
       };
     }
 
-    // Filter out near-silent windows (rms_energy < 15) so silent intros/pauses never create false matches
+    // Filter out near-silent windows (rms_energy < 15) and low-entropy uninformative audio hashes
+    // (total popcount <= 6 or >= 58, or either 32-bit RMS / ZCR half collapsed to <= 2 or >= 30 bits),
+    // which arise from constant tones, steady hums, DC/zero-crossing-flat signals, or flat noise beds.
     const SILENCE_RMS_FLOOR = 15;
-    const activeCand = candidateAudio
-      .filter(c => (c.rms_energy ?? 0) >= SILENCE_RMS_FLOOR)
+    const isLowEntropyAudioHash = (hi: number, lo: number): boolean => {
+      const hiPop = this.popcount32(hi);
+      const loPop = this.popcount32(lo);
+      const totalPop = hiPop + loPop;
+      if (totalPop <= 6 || totalPop >= 58) return true;
+      if (hiPop <= 2 || hiPop >= 30 || loPop <= 2 || loPop >= 30) return true;
+      return false;
+    };
+
+    const nonSilentCand = candidateAudio.filter(c => (c.rms_energy ?? 0) >= SILENCE_RMS_FLOOR);
+    const nonSilentRef = referenceAudio.filter(r => (r.rms_energy ?? 0) >= SILENCE_RMS_FLOOR);
+
+    const activeCand = nonSilentCand
       .map(fp => {
         const [hi, lo] = this.parseHex64ToU32Pair(fp.audio_phash_hex);
         return { fp, hi, lo };
-      });
-    const activeRef = referenceAudio
-      .filter(r => (r.rms_energy ?? 0) >= SILENCE_RMS_FLOOR)
+      })
+      .filter(item => !isLowEntropyAudioHash(item.hi, item.lo));
+
+    const activeRef = nonSilentRef
       .map(fp => {
         const [hi, lo] = this.parseHex64ToU32Pair(fp.audio_phash_hex);
         return { fp, hi, lo };
-      });
+      })
+      .filter(item => !isLowEntropyAudioHash(item.hi, item.lo));
 
     if (activeCand.length === 0 || activeRef.length === 0) {
+      const filteredByEntropyOnly = nonSilentCand.length > 0 && nonSilentRef.length > 0;
       return {
         has_audio: true,
         audio_fingerprint_supported: true,
         audio_match_status: 'NO_MATCH',
         audio_source_status: options?.audioSourceStatus || 'EXTRACTED',
-        audio_status_reason: 'Audio stream contained only silence/near-silent energy below perceptual floor.',
+        audio_status_reason: filteredByEntropyOnly
+          ? 'Audio stream contained only low-entropy/uninformative fingerprints (e.g., constant tone or hum) below perceptual entropy threshold.'
+          : 'Audio stream contained only silence/near-silent energy below perceptual floor.',
         audio_confidence_score: 0,
         audio_similarity_pct: 0,
         matched_duration_sec: 0,
@@ -3045,110 +3070,258 @@ export class FingerprintEngine {
           )
         : 0;
 
-    // Cluster by temporal offset (tolerance +/- 2.5s), deduplicating by BOTH unique reference timestamp and unique candidate window slot
-    const offsetTolerance = 2.5;
-    const candidateOffsets = Array.from(new Set(matchingPairs.map(p => Math.round(p.offsetSec * 2) / 2)));
+    // Priority 3A: Strict 1-to-1 monotonic, non-overlapping, locally contiguous temporal clustering.
+    // - Enforces distinct reference windows and strictly increasing reference timestamps.
+    // - Enforces non-overlapping candidate window progression (>= 75% of refSegDur, min 0.75s) so
+    //   dense overlapping hops (e.g., 0.05s / 0.1s) cannot count overlapping audio twice.
+    // - Enforces local step continuity (<= maxLocalStepGapSec) and tight step offset coherence so
+    //   isolated collisions separated by long gaps cannot form a "coherent" sequence.
+    // - Preserves genuine partial excerpts and multi-segment edited compilations at distinct offsets.
+    const minCandStepSec = Math.max(0.75, Number((refSegDur * 0.75).toFixed(3)));
+    const maxLocalStepGapSec = Math.max(6.0, refSegDur * 3.0);
+    const corridorTolerance = Math.max(1.5, Math.min(2.0, refSegDur * 0.875));
+    const stepOffsetTolerance = Math.max(1.0, Math.min(1.5, refSegDur * 0.625));
 
-    interface OffsetCluster {
-      centerOffset: number;
-      pairs: AudioPairMatch[];
-      avgDist: number;
-      score: number;
-    }
+    const findBestMonotonicAudioChainAtOffset = (
+      pairsPool: AudioPairMatch[],
+      centerOffset: number
+    ): AudioPairMatch[] => {
+      // Group pairs inside this offset corridor by ref.frame_index and retain the top 2 tightest
+      // candidate hops per reference window for fast exact DP even under dense 0.05s candidate hopping.
+      const byRef = new Map<number, AudioPairMatch[]>();
+      for (const p of pairsPool) {
+        if (Math.abs(p.offsetSec - centerOffset) > corridorTolerance) continue;
+        const list = byRef.get(p.ref.frame_index) || [];
+        list.push(p);
+        byRef.set(p.ref.frame_index, list);
+      }
+      if (byRef.size < 2) return [];
 
-    const clusters: OffsetCluster[] = [];
-    for (const centerOffset of candidateOffsets) {
-      const byRefIndex = new Map<number, AudioPairMatch>();
-      for (const p of matchingPairs) {
-        if (Math.abs(p.offsetSec - centerOffset) <= offsetTolerance) {
-          const prev = byRefIndex.get(p.ref.frame_index);
-          if (!prev || p.distance < prev.distance) {
-            byRefIndex.set(p.ref.frame_index, p);
+      const candidatesForDp: AudioPairMatch[] = [];
+      for (const list of byRef.values()) {
+        list.sort(
+          (a, b) =>
+            a.distance - b.distance ||
+            Math.abs(a.offsetSec - centerOffset) - Math.abs(b.offsetSec - centerOffset)
+        );
+        // Deduplicate by cand.frame_index and keep top 2 options per reference window
+        const seenCand = new Set<number>();
+        let kept = 0;
+        for (const item of list) {
+          if (seenCand.has(item.cand.frame_index)) continue;
+          seenCand.add(item.cand.frame_index);
+          candidatesForDp.push(item);
+          kept++;
+          if (kept >= 2) break;
+        }
+      }
+
+      if (candidatesForDp.length < 2) return [];
+
+      // Sort strictly ascending by candidate timestamp, then reference timestamp, then distance
+      candidatesForDp.sort(
+        (a, b) =>
+          a.cand.timestamp_sec - b.cand.timestamp_sec ||
+          a.cand.frame_index - b.cand.frame_index ||
+          a.ref.timestamp_sec - b.ref.timestamp_sec ||
+          a.distance - b.distance
+      );
+
+      const m = candidatesForDp.length;
+      const dpLen = new Array<number>(m).fill(1);
+      const dpDist = candidatesForDp.map(p => p.distance);
+      const dpOffDev = candidatesForDp.map(p => Math.abs(p.offsetSec - centerOffset));
+      const dpPrev = new Array<number>(m).fill(-1);
+
+      let bestEndIdx = 0;
+
+      for (let j = 0; j < m; j++) {
+        const pj = candidatesForDp[j];
+        for (let i = j - 1; i >= 0; i--) {
+          const pi = candidatesForDp[i];
+          const candGap = pj.cand.timestamp_sec - pi.cand.timestamp_sec;
+          // Early exit: sorted by cand.timestamp_sec ASC, so earlier nodes are even further back
+          if (candGap > maxLocalStepGapSec) break;
+          // Prevent overlapping candidate windows from counting as independent audio matches
+          if (candGap < minCandStepSec) continue;
+          // Enforce distinct candidate & reference frames and strictly forward-moving reference timestamps
+          if (pj.cand.frame_index === pi.cand.frame_index) continue;
+          if (pj.ref.frame_index === pi.ref.frame_index) continue;
+          const refGap = pj.ref.timestamp_sec - pi.ref.timestamp_sec;
+          if (refGap <= 0 || refGap > maxLocalStepGapSec) continue;
+          // Enforce step-level temporal offset coherence
+          if (Math.abs(pj.offsetSec - pi.offsetSec) > stepOffsetTolerance) continue;
+
+          const candLen = dpLen[i] + 1;
+          const candDist = dpDist[i] + pj.distance;
+          const candOffDev = dpOffDev[i] + Math.abs(pj.offsetSec - centerOffset);
+
+          if (
+            candLen > dpLen[j] ||
+            (candLen === dpLen[j] && candDist < dpDist[j]) ||
+            (candLen === dpLen[j] && candDist === dpDist[j] && candOffDev < dpOffDev[j])
+          ) {
+            dpLen[j] = candLen;
+            dpDist[j] = candDist;
+            dpOffDev[j] = candOffDev;
+            dpPrev[j] = i;
           }
         }
-      }
-      // Also enforce 1-to-1 candidate frame_index mapping so one candidate window cannot match multiple ref frames
-      const byCandIndex = new Map<number, AudioPairMatch>();
-      for (const p of byRefIndex.values()) {
-        const prev = byCandIndex.get(p.cand.frame_index);
-        if (!prev || p.distance < prev.distance) {
-          byCandIndex.set(p.cand.frame_index, p);
+
+        if (
+          dpLen[j] > dpLen[bestEndIdx] ||
+          (dpLen[j] === dpLen[bestEndIdx] && dpDist[j] < dpDist[bestEndIdx]) ||
+          (dpLen[j] === dpLen[bestEndIdx] &&
+            dpDist[j] === dpDist[bestEndIdx] &&
+            dpOffDev[j] < dpOffDev[bestEndIdx])
+        ) {
+          bestEndIdx = j;
         }
       }
-      const list = Array.from(byCandIndex.values()).sort((a, b) => a.cand.timestamp_sec - b.cand.timestamp_sec);
-      if (list.length > 0) {
-        const avgD = list.reduce((s, x) => s + x.distance, 0) / list.length;
-        // Prefer larger coherent clusters with tighter Hamming distance
-        const score = list.length * (1 - avgD / 64);
-        clusters.push({ centerOffset, pairs: list, avgDist: avgD, score });
+
+      if (dpLen[bestEndIdx] < 2) return [];
+
+      const chain: AudioPairMatch[] = [];
+      let cur = bestEndIdx;
+      while (cur !== -1) {
+        chain.push(candidatesForDp[cur]);
+        cur = dpPrev[cur];
       }
-    }
+      chain.reverse();
+      return chain;
+    };
 
-    clusters.sort((a, b) => b.score - a.score || b.pairs.length - a.pairs.length || a.avgDist - b.avgDist);
-    const primaryCluster = clusters[0];
-    const bestCluster: AudioPairMatch[] = primaryCluster ? primaryCluster.pairs : [];
-    const bestOffset = primaryCluster ? primaryCluster.centerOffset : 0;
+    const findBestCoherentAudioSegment = (
+      pairsPool: AudioPairMatch[]
+    ): { chain: AudioPairMatch[]; centerOffset: number; avgDist: number; score: number } => {
+      if (pairsPool.length < 2) {
+        return { chain: [], centerOffset: 0, avgDist: 64, score: 0 };
+      }
 
-    // Also include non-overlapping secondary coherent clusters (>= 3 segments) for spliced/edited partial clips
-    const combinedPairs: AudioPairMatch[] = [...bestCluster];
-    const usedRefIndices = new Set(bestCluster.map(p => p.ref.frame_index));
-    const usedCandTimestamps = new Set(bestCluster.map(p => Math.round(p.cand.timestamp_sec)));
-    for (let i = 1; i < clusters.length; i++) {
-      const cl = clusters[i];
-      if (Math.abs(cl.centerOffset - bestOffset) <= offsetTolerance * 2) continue;
-      const disjoint = cl.pairs.filter(
-        p => !usedRefIndices.has(p.ref.frame_index) && !usedCandTimestamps.has(Math.round(p.cand.timestamp_sec))
+      const candidateOffsets = Array.from(
+        new Set(pairsPool.map(p => Math.round(p.offsetSec * 2) / 2))
       );
-      if (disjoint.length >= 3) {
-        for (const p of disjoint) {
-          combinedPairs.push(p);
-          usedRefIndices.add(p.ref.frame_index);
-          usedCandTimestamps.add(Math.round(p.cand.timestamp_sec));
-        }
-      }
-    }
-    combinedPairs.sort((a, b) => a.cand.timestamp_sec - b.cand.timestamp_sec);
 
-    // Group matched pairs into contiguous matched audio timeline segments
-    const matchedAudioSegments: NonNullable<AudioMatchMetrics['matched_audio_segments']> = [];
-    if (combinedPairs.length > 0) {
-      let currentGroup: AudioPairMatch[] = [combinedPairs[0]];
-      const flushGroup = () => {
-        if (currentGroup.length === 0) return;
-        const rStart = Math.min(...currentGroup.map(p => p.ref.timestamp_sec));
-        const rEnd = Math.max(...currentGroup.map(p => p.ref.timestamp_sec + refSegDur));
-        const cStart = Math.min(...currentGroup.map(p => p.cand.timestamp_sec));
-        const cEnd = Math.max(...currentGroup.map(p => p.cand.timestamp_sec + candSegDur));
-        const gAvg = Number((currentGroup.reduce((s, p) => s + p.distance, 0) / currentGroup.length).toFixed(2));
-        const gOffset = Number(
-          (currentGroup.reduce((s, p) => s + p.offsetSec, 0) / currentGroup.length).toFixed(2)
-        );
-        matchedAudioSegments.push({
-          segment_index: matchedAudioSegments.length + 1,
-          reference_start_sec: Number(rStart.toFixed(2)),
-          reference_end_sec: Number(rEnd.toFixed(2)),
-          candidate_start_sec: Number(cStart.toFixed(2)),
-          candidate_end_sec: Number(cEnd.toFixed(2)),
-          matched_count: currentGroup.length,
-          duration_sec: Number(Math.max(refSegDur, currentGroup.length * refSegDur).toFixed(2)),
-          avg_hamming_dist: gAvg,
-          offset_sec: gOffset
-        });
-      };
-      for (let i = 1; i < combinedPairs.length; i++) {
-        const prev = combinedPairs[i - 1];
-        const curr = combinedPairs[i];
-        const candGap = curr.cand.timestamp_sec - prev.cand.timestamp_sec;
-        const offsetDiff = Math.abs(curr.offsetSec - prev.offsetSec);
-        if (candGap <= Math.max(6, refSegDur * 3) && offsetDiff <= offsetTolerance) {
-          currentGroup.push(curr);
-        } else {
-          flushGroup();
-          currentGroup = [curr];
+      let bestChain: AudioPairMatch[] = [];
+      let bestCenter = 0;
+      let bestAvgDist = 64;
+      let bestScore = 0;
+
+      for (const center of candidateOffsets) {
+        const chain = findBestMonotonicAudioChainAtOffset(pairsPool, center);
+        if (chain.length < 2) continue;
+        const avgD = chain.reduce((s, x) => s + x.distance, 0) / chain.length;
+        const score = chain.length * (1 - avgD / 64);
+        if (
+          score > bestScore ||
+          (score === bestScore && chain.length > bestChain.length) ||
+          (score === bestScore && chain.length === bestChain.length && avgD < bestAvgDist)
+        ) {
+          bestChain = chain;
+          bestCenter = center;
+          bestAvgDist = avgD;
+          bestScore = score;
         }
       }
-      flushGroup();
+
+      if (bestChain.length > 0) {
+        bestCenter = Number(
+          (bestChain.reduce((s, x) => s + x.offsetSec, 0) / bestChain.length).toFixed(2)
+        );
+      }
+
+      return { chain: bestChain, centerOffset: bestCenter, avgDist: bestAvgDist, score: bestScore };
+    };
+
+    const selectedCoherentSegments: Array<{
+      chain: AudioPairMatch[];
+      centerOffset: number;
+      avgDist: number;
+    }> = [];
+    const claimedRefIndices = new Set<number>();
+    const claimedCandTimestamps: number[] = [];
+
+    const primarySegment = findBestCoherentAudioSegment(matchingPairs);
+    const bestOffset = primarySegment.chain.length >= 2 ? primarySegment.centerOffset : 0;
+
+    if (primarySegment.chain.length >= 2) {
+      selectedCoherentSegments.push({
+        chain: primarySegment.chain,
+        centerOffset: primarySegment.centerOffset,
+        avgDist: primarySegment.avgDist
+      });
+      for (const p of primarySegment.chain) {
+        claimedRefIndices.add(p.ref.frame_index);
+        claimedCandTimestamps.push(p.cand.timestamp_sec);
+      }
+
+      // Extract additional disjoint coherent segments (for spliced/edited partial clips at distinct offsets)
+      const MAX_COHERENT_AUDIO_SEGMENTS = 16;
+      while (selectedCoherentSegments.length < MAX_COHERENT_AUDIO_SEGMENTS) {
+        const remainingPool = matchingPairs.filter(p => {
+          if (claimedRefIndices.has(p.ref.frame_index)) return false;
+          for (let k = 0; k < claimedCandTimestamps.length; k++) {
+            if (Math.abs(p.cand.timestamp_sec - claimedCandTimestamps[k]) < minCandStepSec) {
+              return false;
+            }
+          }
+          return true;
+        });
+        if (remainingPool.length < 2) break;
+
+        const nextSeg = findBestCoherentAudioSegment(remainingPool);
+        const qualifiesAsSecondary =
+          nextSeg.chain.length >= 3 ||
+          (nextSeg.chain.length === 2 &&
+            nextSeg.avgDist <= 11 &&
+            nextSeg.chain[1].cand.timestamp_sec - nextSeg.chain[0].cand.timestamp_sec <=
+              refSegDur * 2.25);
+        if (!qualifiesAsSecondary) break;
+
+        selectedCoherentSegments.push({
+          chain: nextSeg.chain,
+          centerOffset: nextSeg.centerOffset,
+          avgDist: nextSeg.avgDist
+        });
+        for (const p of nextSeg.chain) {
+          claimedRefIndices.add(p.ref.frame_index);
+          claimedCandTimestamps.push(p.cand.timestamp_sec);
+        }
+      }
     }
+
+    const combinedPairs: AudioPairMatch[] = selectedCoherentSegments
+      .flatMap(s => s.chain)
+      .sort((a, b) => a.cand.timestamp_sec - b.cand.timestamp_sec);
+
+    // Build matched_audio_segments directly from verified coherent segments (chronological by candidate start)
+    const matchedAudioSegments: NonNullable<AudioMatchMetrics['matched_audio_segments']> =
+      [...selectedCoherentSegments]
+        .sort((a, b) => a.chain[0].cand.timestamp_sec - b.chain[0].cand.timestamp_sec)
+        .map((seg, idx) => {
+          const group = seg.chain;
+          const rStart = Math.min(...group.map(p => p.ref.timestamp_sec));
+          const rEnd = Math.max(...group.map(p => p.ref.timestamp_sec + refSegDur));
+          const cStart = Math.min(...group.map(p => p.cand.timestamp_sec));
+          const cEnd = Math.max(...group.map(p => p.cand.timestamp_sec + candSegDur));
+          const gAvg = Number(
+            (group.reduce((s, p) => s + p.distance, 0) / group.length).toFixed(2)
+          );
+          const gOffset = Number(
+            (group.reduce((s, p) => s + p.offsetSec, 0) / group.length).toFixed(2)
+          );
+          return {
+            segment_index: idx + 1,
+            reference_start_sec: Number(rStart.toFixed(2)),
+            reference_end_sec: Number(rEnd.toFixed(2)),
+            candidate_start_sec: Number(cStart.toFixed(2)),
+            candidate_end_sec: Number(cEnd.toFixed(2)),
+            matched_count: group.length,
+            duration_sec: Number(Math.max(refSegDur, group.length * refSegDur).toFixed(2)),
+            avg_hamming_dist: gAvg,
+            offset_sec: gOffset
+          };
+        });
 
     const matchedSegmentsCount = combinedPairs.length;
     const matchedDuration = Number((matchedSegmentsCount * refSegDur).toFixed(2));
@@ -3162,11 +3335,12 @@ export class FingerprintEngine {
         ? Math.min(100, Number(((matchedDuration / totalRefDurationSec) * 100).toFixed(2)))
         : 0;
 
-    const clusterMinDist = combinedPairs.length > 0 ? Math.min(...combinedPairs.map(p => p.distance)) : minAudioDist;
+    const clusterMinDist =
+      combinedPairs.length > 0 ? Math.min(...combinedPairs.map(p => p.distance)) : minAudioDist;
 
-    // Honest match status & scoring: NEVER report ~50% similarity when zero segments match,
-    // and suppress isolated single-segment chance collisions (> 8 bits) across large reference catalogs.
-    if (matchedSegmentsCount === 0 || (matchedSegmentsCount === 1 && clusterMinDist > 8)) {
+    // Honest match status & scoring: NEVER report a match when no coherent multi-segment sequence exists.
+    // Single-window collisions (including short clips) and scattered/backwards/overlapping hits are rejected.
+    if (selectedCoherentSegments.length === 0 || matchedSegmentsCount < 2 || uniqueRefMatched < 2) {
       return {
         has_audio: true,
         audio_fingerprint_supported: true,
@@ -3189,17 +3363,63 @@ export class FingerprintEngine {
         matched_audio_pairs: []
       };
     }
+
+    // Priority 3B: Stationary-sequence low-entropy safeguard.
+    // Pure constant tones and steady mains hums (e.g., 440Hz sine, 60Hz hum) can yield mid-range
+    // per-window popcounts due to window-boundary phase beating, yet repeat nearly the exact same
+    // 64-bit hash across every consecutive window. Genuine speech/music transitions vary substantially
+    // across 2s windows (empirically >= 19 bits minimum across reference tracks).
+    const [firstRefHi, firstRefLo] = this.parseHex64ToU32Pair(combinedPairs[0].ref.audio_phash_hex);
+    const [firstCandHi, firstCandLo] = this.parseHex64ToU32Pair(combinedPairs[0].cand.audio_phash_hex);
+    let maxRefTemporalSpread = 0;
+    let maxCandTemporalSpread = 0;
+    for (let i = 1; i < combinedPairs.length; i++) {
+      const [rHi, rLo] = this.parseHex64ToU32Pair(combinedPairs[i].ref.audio_phash_hex);
+      const [cHi, cLo] = this.parseHex64ToU32Pair(combinedPairs[i].cand.audio_phash_hex);
+      const refSpread =
+        this.popcount32((firstRefHi ^ rHi) >>> 0) + this.popcount32((firstRefLo ^ rLo) >>> 0);
+      const candSpread =
+        this.popcount32((firstCandHi ^ cHi) >>> 0) + this.popcount32((firstCandLo ^ cLo) >>> 0);
+      if (refSpread > maxRefTemporalSpread) maxRefTemporalSpread = refSpread;
+      if (candSpread > maxCandTemporalSpread) maxCandTemporalSpread = candSpread;
+    }
+    if (maxRefTemporalSpread <= 4 || maxCandTemporalSpread <= 4) {
+      return {
+        has_audio: true,
+        audio_fingerprint_supported: true,
+        audio_match_status: 'NO_MATCH',
+        audio_source_status: options?.audioSourceStatus || 'EXTRACTED',
+        audio_status_reason:
+          'Audio match rejected by low-entropy safeguard: matched windows exhibited stationary/repeating hashes (constant tone or hum with negligible temporal diversity).',
+        audio_confidence_score: 0,
+        audio_similarity_pct: 0,
+        matched_duration_sec: 0,
+        audio_hash_sample: candidateAudio[0]?.audio_phash_hex,
+        matched_segments_count: 0,
+        total_compared_segments: candidateAudio.length,
+        total_reference_audio_segments: referenceAudio.length,
+        candidate_audio_coverage_pct: 0,
+        reference_audio_coverage_pct: 0,
+        best_temporal_offset_sec: 0,
+        min_audio_hamming_dist: minAudioDist,
+        avg_audio_hamming_dist: 64,
+        matched_audio_segments: [],
+        matched_audio_pairs: []
+      };
+    }
+
     const avgAudioDist = Number(
       (combinedPairs.reduce((s, p) => s + p.distance, 0) / combinedPairs.length).toFixed(2)
     );
-    const effectiveCandSlots = Math.max(
-      1,
-      Math.round(totalCandDurationSec / Math.max(refSegDur, candHopSec))
-    );
-    const isShortClipSingleMatch =
-      effectiveCandSlots <= 2 && matchedSegmentsCount === 1 && clusterMinDist <= 8;
+    const primaryChain = selectedCoherentSegments[0].chain;
+    const primaryCandSpan =
+      primaryChain[primaryChain.length - 1].cand.timestamp_sec - primaryChain[0].cand.timestamp_sec;
+    const hasTightTwoSegmentRun =
+      primaryChain.length === 2 &&
+      primaryCandSpan <= refSegDur * 2.25 &&
+      selectedCoherentSegments[0].avgDist <= 12.0;
     const isConfirmedAudioCluster =
-      (matchedSegmentsCount >= 2 && avgAudioDist <= 14.5) || isShortClipSingleMatch;
+      (matchedSegmentsCount >= 3 && avgAudioDist <= 14.5) || hasTightTwoSegmentRun;
 
     const audioMatchStatus: AudioMatchMetrics['audio_match_status'] = isConfirmedAudioCluster
       ? 'MATCHED'
@@ -3208,13 +3428,33 @@ export class FingerprintEngine {
     const clusterSimilarity = Math.max(0, 1 - avgAudioDist / 64);
     const similarityPct = Number((clusterSimilarity * 100).toFixed(2));
 
-    // Confidence score (0.0 - 0.99) grounded in cluster agreement + temporal sequence depth + candidate coverage
-    const sequenceDepthFactor = Math.min(1.0, matchedSegmentsCount / 5);
-    const coverageBoost = Math.min(1.0, Math.max(0.55, candCoveragePct / 100 + 0.35));
-    const rawAudioConfidence = clusterSimilarity * (0.45 + 0.55 * sequenceDepthFactor) * coverageBoost;
+    // Priority 3B: Calibrated, evidence-based audio confidence formula (0.0 - 0.99).
+    // - Removes the artificial Math.max(0.45, ...) floor and /5 saturation cap.
+    // - Combines distance-weighted perceptual precision, gradual asymptotic sequence depth,
+    //   meaningful proportional duration coverage, and conservative small-sequence scaling.
+    const distQuality = Math.max(0, 1 - Math.pow(avgAudioDist / 19, 1.8) * 0.52);
+    const audioPrecision = clusterSimilarity * distQuality;
+
+    const sequenceDepth = 1 - Math.exp(-matchedSegmentsCount / 6.0);
+    const proportionalCoverage = Math.max(candCoveragePct / 100, refCoveragePct / 100);
+    const effectiveCoverage = proportionalCoverage * Math.min(1.0, (matchedSegmentsCount + 1) / 5.0);
+    const strongerSupport = Math.max(sequenceDepth, effectiveCoverage);
+    const weakerSupport = Math.min(sequenceDepth, effectiveCoverage);
+    const evidenceSupport = Math.min(1.0, 0.78 * strongerSupport + 0.22 * weakerSupport);
+
+    const sequenceMultiplier =
+      matchedSegmentsCount >= 5
+        ? 1.0
+        : matchedSegmentsCount === 4
+        ? 0.94
+        : matchedSegmentsCount === 3
+        ? 0.86
+        : 0.74;
+
+    const rawAudioConfidence = audioPrecision * evidenceSupport * sequenceMultiplier;
     const audioConfidenceScore = isConfirmedAudioCluster
-      ? Number(Math.min(0.99, Math.max(0.45, rawAudioConfidence)).toFixed(4))
-      : Number(Math.min(0.38, rawAudioConfidence * 0.5).toFixed(4));
+      ? Number(Math.min(0.99, Math.max(0, rawAudioConfidence)).toFixed(4))
+      : Number(Math.min(0.35, Math.max(0, rawAudioConfidence * 0.6)).toFixed(4));
 
     const refStart = Math.min(...combinedPairs.map(p => p.ref.timestamp_sec));
     const refEnd = Math.max(...combinedPairs.map(p => p.ref.timestamp_sec + refSegDur));
@@ -3229,7 +3469,7 @@ export class FingerprintEngine {
       audio_status_reason:
         audioMatchStatus === 'MATCHED'
           ? `Matched ${matchedSegmentsCount} coherent audio segment(s) (${matchedDuration.toFixed(1)}s, avg distance ${avgAudioDist}/64 bits) across ${matchedAudioSegments.length} timeline segment(s) at offset ${bestOffset >= 0 ? '+' : ''}${bestOffset.toFixed(1)}s.`
-          : `Isolated weak acoustic similarity (${matchedSegmentsCount} segment, avg distance ${avgAudioDist}/64 bits); insufficient temporal sequence coherence for confirmed audio match.`,
+          : `Weak acoustic sequence (${matchedSegmentsCount} segments, avg distance ${avgAudioDist}/64 bits); insufficient precision/continuity for confirmed audio match.`,
       audio_confidence_score: audioConfidenceScore,
       audio_similarity_pct: similarityPct,
       matched_duration_sec: matchedDuration,
@@ -3259,9 +3499,147 @@ export class FingerprintEngine {
   }
 
   /**
+   * Distinguishes temporally sampled video stream frames from static preview imagery
+   * (e.g., YouTube multi-resolution thumbnails, Dailymotion filmstrip tiles, or sparse preview sprites).
+   * Static preview imagery is preserved for discovery and investigation but cannot independently
+   * establish a confirmed forensic match.
+   */
+  public static classifyCandidateFrameEvidenceSource(params: {
+    candidate?: Partial<CandidateItem>;
+    candidateFps: FrameFingerprint[];
+    candidateDurationSec?: number;
+  }): {
+    isStaticPreviewOnly: boolean;
+    sourceKind: 'DECODED_VIDEO_FRAME' | 'STATIC_PREVIEW_IMAGE' | 'FILMSTRIP_TILE';
+    reasons: string[];
+  } {
+    const reasons: string[] = [];
+    const cand = params.candidate;
+    const fps = params.candidateFps || [];
+
+    // 1. Check explicit frame-level provenance tags if present
+    const hasFilmstripTag = fps.some(f => (f as any).frame_source_kind === 'FILMSTRIP_TILE');
+    const hasStaticTag = fps.some(f => (f as any).frame_source_kind === 'STATIC_PREVIEW_IMAGE');
+    if (hasFilmstripTag) {
+      reasons.push('Candidate frames were extracted from a static filmstrip/storyboard sprite rather than a decoded video stream.');
+      return { isStaticPreviewOnly: true, sourceKind: 'FILMSTRIP_TILE', reasons };
+    }
+    if (hasStaticTag) {
+      reasons.push('Candidate frames were fetched from static platform preview thumbnails rather than temporally sampled video frames.');
+      return { isStaticPreviewOnly: true, sourceKind: 'STATIC_PREVIEW_IMAGE', reasons };
+    }
+
+    const mediaUrl = (cand?.media_url || '').trim();
+    const sourceUrl = (cand?.source_url || '').trim();
+    const hasDirectVideoFile = Boolean(cand?.file_path);
+    const directStreamPattern = /\.(mp4|m3u8|webm|mkv|mov|ts|mpd)(\?|$)/i;
+    const staticImageOrFilmstripUrlPattern =
+      /\.(jpe?g|png|webp|gif)(\?|$)|i\.ytimg\.com\/vi\/|filmstrip|storyboard|sprite|mosaic/i;
+
+    const hasDirectVideoStreamUrl = Boolean(
+      mediaUrl && directStreamPattern.test(mediaUrl) && !staticImageOrFilmstripUrlPattern.test(mediaUrl)
+    );
+    const hasExplicitDirectVideoType = Boolean(
+      cand?.media_type &&
+      ['MP4', 'HLS_M3U8', 'DASH_MPD', 'WEBM'].includes(cand.media_type)
+    );
+
+    // 2. Explicit static image / filmstrip URL as media source
+    if (mediaUrl && staticImageOrFilmstripUrlPattern.test(mediaUrl) && !hasDirectVideoFile) {
+      const isFilmstrip = /filmstrip|storyboard|sprite|mosaic/i.test(mediaUrl);
+      reasons.push(
+        isFilmstrip
+          ? `Media source (${mediaUrl}) is a static filmstrip/storyboard image rather than a decoded video stream.`
+          : `Media source (${mediaUrl}) is a static preview image rather than a decoded video stream.`
+      );
+      return {
+        isStaticPreviewOnly: true,
+        sourceKind: isFilmstrip ? 'FILMSTRIP_TILE' : 'STATIC_PREVIEW_IMAGE',
+        reasons
+      };
+    }
+
+    // 3. HTML_PLAYER webpage without an acquired local video file or direct video stream URL
+    //    (catches platforms returning 5-12 thumbnails/filmstrip tiles, not just <= 4 frames)
+    const isKnownWebPlayerPage = Boolean(
+      this.extractYouTubeVideoId(mediaUrl || sourceUrl) ||
+      /dailymotion\.com\/video\/|dai\.ly\//i.test(mediaUrl || sourceUrl)
+    );
+
+    if (
+      !hasDirectVideoFile &&
+      !hasDirectVideoStreamUrl &&
+      (cand?.media_type === 'HTML_PLAYER' || (!hasExplicitDirectVideoType && isKnownWebPlayerPage))
+    ) {
+      const isFilmstripPlatform = /dailymotion\.com\/video\/|dai\.ly\//i.test(mediaUrl || sourceUrl);
+      reasons.push(
+        `Candidate (${cand?.platform || cand?.domain || 'web player'}) is an HTML player page without an acquired video stream or local media file; the ${fps.length} extracted image(s) represent static preview/filmstrip imagery rather than temporally sampled video frames.`
+      );
+      return {
+        isStaticPreviewOnly: true,
+        sourceKind: isFilmstripPlatform ? 'FILMSTRIP_TILE' : 'STATIC_PREVIEW_IMAGE',
+        reasons
+      };
+    }
+
+    // 4. Structural timestamp signature of static/sparse preview images when no direct video file/stream exists
+    if (!hasDirectVideoFile && !hasDirectVideoStreamUrl && !hasExplicitDirectVideoType && fps.length >= 2) {
+      const timestamps = fps.map(f => Number(f.timestamp_sec ?? 0)).filter(Number.isFinite);
+      if (timestamps.length >= 2) {
+        const minTs = Math.min(...timestamps);
+        const maxTs = Math.max(...timestamps);
+        const spanSec = maxTs - minTs;
+        if (spanSec === 0) {
+          reasons.push('All candidate frames share an identical timestamp (0s temporal span), indicating static preview images rather than temporally sampled video.');
+          return { isStaticPreviewOnly: true, sourceKind: 'STATIC_PREVIEW_IMAGE', reasons };
+        }
+        const declaredDuration = params.candidateDurationSec ?? cand?.media_duration_sec ?? 0;
+        if (declaredDuration >= 60 && fps.length <= 12 && spanSec < declaredDuration * 0.25 && maxTs <= 24) {
+          reasons.push(
+            `Sparse candidate frame set (${fps.length} images covering ${spanSec.toFixed(1)}s of a ${Math.round(declaredDuration)}s video without a direct stream) exhibits static preview/thumbnail metadata rather than full-duration temporal video sampling.`
+          );
+          return { isStaticPreviewOnly: true, sourceKind: 'STATIC_PREVIEW_IMAGE', reasons };
+        }
+      }
+    }
+
+    return {
+      isStaticPreviewOnly: false,
+      sourceKind: 'DECODED_VIDEO_FRAME',
+      reasons
+    };
+  }
+
+  /**
+   * Estimates the median positive sampling interval (in seconds) across a frame fingerprint sequence.
+   */
+  private static estimateSamplingIntervalSec(fps: FrameFingerprint[]): number {
+    if (fps.length < 2) return 2.0;
+    const sortedTs = Array.from(
+      new Set(
+        fps
+          .map(f => Number(f.timestamp_sec))
+          .filter(t => Number.isFinite(t))
+      )
+    ).sort((a, b) => a - b);
+
+    if (sortedTs.length < 2) return 2.0;
+    const deltas: number[] = [];
+    for (let i = 1; i < sortedTs.length; i++) {
+      const d = sortedTs[i] - sortedTs[i - 1];
+      if (d > 0.05) deltas.push(d);
+    }
+    if (deltas.length === 0) return 2.0;
+    deltas.sort((a, b) => a - b);
+    const median = deltas[Math.floor(deltas.length / 2)];
+    return Math.max(0.5, Math.min(10.0, Number(median.toFixed(3))));
+  }
+
+  /**
    * Performs full-coverage All-to-All (R x C) cross-timestamp visual fingerprint comparison,
-   * duplicate/static frame suppression, temporal offset & reordered segment clustering,
-   * and video + audio sequence alignment.
+   * strict 1-to-1 forward-moving temporal coherence clustering (including multi-segment
+   * compilation/edited clip detection), duplicate/static frame suppression, and video + audio
+   * sequence alignment.
    */
   public static compareFingerprintSequences(
     candidateFps: FrameFingerprint[],
@@ -3276,6 +3654,8 @@ export class FingerprintEngine {
       referenceAudioFps?: AudioFingerprint[];
       audioSourceStatus?: AudioMatchMetrics['audio_source_status'];
       audioStatusReason?: string;
+      isStaticPreviewOnly?: boolean;
+      frameSourceKind?: 'DECODED_VIDEO_FRAME' | 'STATIC_PREVIEW_IMAGE' | 'FILMSTRIP_TILE';
     } = {}
   ): {
     matchStatus: 'POTENTIAL_MATCH' | 'NO_MATCH';
@@ -3295,6 +3675,17 @@ export class FingerprintEngine {
     const threshold = options.hammingThreshold ?? (isLiveSports ? 16 : 13);
     const minMatched = options.minMatchedFrames ?? 2;
 
+    const previewSourceCheck = this.classifyCandidateFrameEvidenceSource({
+      candidateFps,
+      candidateDurationSec: options.candidateDurationSec
+    });
+    const isStaticPreviewCandidate = Boolean(
+      options.isStaticPreviewOnly ||
+      options.frameSourceKind === 'STATIC_PREVIEW_IMAGE' ||
+      options.frameSourceKind === 'FILMSTRIP_TILE' ||
+      previewSourceCheck.isStaticPreviewOnly
+    );
+
     const audioMetrics: AudioMatchMetrics | undefined =
       options.candidateAudioFps || options.referenceAudioFps || options.audioSourceStatus
         ? this.compareAudioFingerprints(
@@ -3307,11 +3698,20 @@ export class FingerprintEngine {
           )
         : undefined;
 
+    const isIndisputableIndependentAudioMatch = Boolean(
+      audioMetrics?.has_audio &&
+      audioMetrics.audio_match_status === 'MATCHED' &&
+      (audioMetrics.matched_segments_count ?? 0) >= 5 &&
+      (audioMetrics.audio_confidence_score ?? 0) >= 0.75 &&
+      (audioMetrics.avg_audio_hamming_dist ?? 64) <= 10.0 &&
+      (audioMetrics.min_audio_hamming_dist ?? 64) <= 6
+    );
     const isStrongIndependentAudioMatch = Boolean(
       audioMetrics?.has_audio &&
       audioMetrics.audio_match_status === 'MATCHED' &&
       (audioMetrics.matched_segments_count ?? 0) >= 3 &&
-      (audioMetrics.audio_confidence_score ?? 0) >= 0.55
+      (audioMetrics.audio_confidence_score ?? 0) >= 0.55 &&
+      (audioMetrics.avg_audio_hamming_dist ?? 64) <= 14.0
     );
     const isModerateIndependentAudioMatch = Boolean(
       audioMetrics?.has_audio &&
@@ -3359,7 +3759,11 @@ export class FingerprintEngine {
       const resolvedAudioMetrics: AudioMatchMetrics | undefined = audioMetrics
         ? {
             ...audioMetrics,
-            verification_modality: isModerateIndependentAudioMatch ? 'AUDIO_ONLY' : 'NONE'
+            verification_modality: isModerateIndependentAudioMatch ? 'AUDIO_ONLY' : 'NONE',
+            multimodal_alignment_status: isModerateIndependentAudioMatch ? 'AUDIO_ONLY' : 'NOT_APPLICABLE',
+            multimodal_bonus_applied: 0,
+            visual_only_is_match: false,
+            visual_only_confidence_score: 0
           }
         : undefined;
 
@@ -3488,142 +3892,337 @@ export class FingerprintEngine {
         all_matched_pairs: []
       };
 
+      // Priority 3C: Distinguish genuinely unavailable/static-preview video from available
+      // decoded video that produced contradictory (0-match) visual evidence.
+      // Weak or moderate audio evidence must NOT override contradictory decoded video.
+      const hasDecodedVideoContradiction = !isStaticPreviewCandidate && candidateFps.length > 0;
+      const canAudioOverrideNoVisual = hasDecodedVideoContradiction
+        ? isIndisputableIndependentAudioMatch
+        : isStrongIndependentAudioMatch;
+      const canAudioSurfaceUncertain = !hasDecodedVideoContradiction && isModerateIndependentAudioMatch;
+      const audioOnlyConfidence = audioMetrics?.audio_confidence_score ?? 0;
+
+      const noVisualAudioWarning =
+        hasDecodedVideoContradiction && audioMetrics?.audio_match_status === 'MATCHED'
+          ? canAudioOverrideNoVisual
+            ? `Decoded video frames (${candidateFps.length}) did not match reference frames, but sustained high-confidence acoustic evidence (${audioMetrics.matched_segments_count} segments, ${(audioOnlyConfidence * 100).toFixed(1)}% confidence, avg dist ${audioMetrics.avg_audio_hamming_dist}/64 bits) independently matched.`
+            : `Audio override blocked: ${audioMetrics.matched_segments_count ?? 0} matched audio segment(s) (${(audioOnlyConfidence * 100).toFixed(1)}% confidence, avg dist ${audioMetrics.avg_audio_hamming_dist ?? 64}/64 bits) are insufficient to override contradictory decoded video (${candidateFps.length} frames, 0 matches).`
+          : undefined;
+
       const resolvedNoVisualAudioMetrics: AudioMatchMetrics | undefined = audioMetrics
         ? {
             ...audioMetrics,
-            verification_modality: isModerateIndependentAudioMatch ? 'AUDIO_ONLY' : 'NONE'
+            verification_modality:
+              canAudioOverrideNoVisual || canAudioSurfaceUncertain ? 'AUDIO_ONLY' : 'NONE',
+            multimodal_alignment_status:
+              canAudioOverrideNoVisual || canAudioSurfaceUncertain ? 'AUDIO_ONLY' : 'NOT_APPLICABLE',
+            multimodal_alignment_warning: noVisualAudioWarning,
+            multimodal_bonus_applied: 0,
+            visual_only_is_match: false,
+            visual_only_confidence_score: 0
           }
         : undefined;
-      const audioOnlyConfidence = audioMetrics?.audio_confidence_score ?? 0;
 
       return {
-        matchStatus: isStrongIndependentAudioMatch ? 'POTENTIAL_MATCH' : 'NO_MATCH',
-        matchClassification: isStrongIndependentAudioMatch
+        matchStatus: canAudioOverrideNoVisual ? 'POTENTIAL_MATCH' : 'NO_MATCH',
+        matchClassification: canAudioOverrideNoVisual
           ? (audioMetrics?.candidate_audio_coverage_pct ?? 0) >= 70 &&
             (audioMetrics?.reference_audio_coverage_pct ?? 0) >= 70
             ? 'FULL_COPY'
             : 'PARTIAL_REUSE'
-          : isModerateIndependentAudioMatch || minGlobalDist <= 20
+          : canAudioSurfaceUncertain || minGlobalDist <= 20
           ? 'UNCERTAIN_MATCH'
           : 'NO_MATCH',
-        confidenceScore: isModerateIndependentAudioMatch ? audioOnlyConfidence : 0.0,
+        confidenceScore: canAudioOverrideNoVisual || canAudioSurfaceUncertain ? audioOnlyConfidence : 0.0,
         visualSimilarityScore,
         minHammingDist: minGlobalDist,
         avgHammingDist: allBestAvgDist,
         matchedFramesCount: 0,
         totalComparedFrames: candidateFps.length,
-        temporalOffsetSec: isModerateIndependentAudioMatch
-          ? audioMetrics?.best_temporal_offset_sec ?? bestVisualOffset
-          : bestVisualOffset,
+        temporalOffsetSec:
+          canAudioOverrideNoVisual || canAudioSurfaceUncertain
+            ? audioMetrics?.best_temporal_offset_sec ?? bestVisualOffset
+            : bestVisualOffset,
         samplePairs: fallbackVisualPairs,
         coverageMetrics: noMatchCoverage,
         audioMatch: resolvedNoVisualAudioMetrics
       };
     }
 
-    // Estimate sampling intervals for offset window calibration
-    const refInterval = referenceFps.length >= 2
-      ? Math.max(0.5, Math.abs(referenceFps[1].timestamp_sec - referenceFps[0].timestamp_sec))
-      : 2.0;
-    const candInterval = candidateFps.length >= 2
-      ? Math.max(0.5, Math.abs(candidateFps[1].timestamp_sec - candidateFps[0].timestamp_sec))
-      : 2.0;
+    // Estimate sampling intervals for offset window calibration (median positive delta, bounded)
+    const refInterval = this.estimateSamplingIntervalSec(referenceFps);
+    const candInterval = this.estimateSamplingIntervalSec(candidateFps);
 
-    // 1. Temporal offset clustering with tolerance window (adapts to different sampling rates / frame rates)
-    const offsetWindow = Math.max(isLiveSports ? 2.5 : 1.5, Math.max(refInterval, candInterval) * 0.85);
-    let bestOffset = 0;
-    let maxClusterSize = 0;
-    let bestClusterMatches: PairMatch[] = [];
+    // 1. Strict 1-to-1 forward-moving temporal coherence clustering (supports multi-segment compilations
+    //    while rejecting scattered frame collisions, backwards/non-monotonic timestamps, and repeated
+    //    collisions against a single reference frame).
+    const offsetWindow = Math.max(
+      isLiveSports ? 2.5 : 1.75,
+      Math.min(5.0, Math.max(refInterval, candInterval) * 0.9)
+    );
 
-    const candidateOffsets = Array.from(new Set(matchedPairs.map(p => Math.round(p.offsetSec * 2) / 2)));
-    for (const centerOffset of candidateOffsets) {
-      const uniqueCand = new Map<number, PairMatch>();
-      for (const p of matchedPairs) {
-        if (Math.abs(p.offsetSec - centerOffset) <= offsetWindow) {
-          const prev = uniqueCand.get(p.candFp.frame_index);
+    const findBestMonotonicChainAtOffset = (
+      pairsPool: PairMatch[],
+      centerOffset: number
+    ): PairMatch[] => {
+      // Deduplicate by (cand_idx, ref_idx) within this offset corridor
+      const pairKeyBest = new Map<string, PairMatch>();
+      for (const p of pairsPool) {
+        if (Math.abs(p.offsetSec - centerOffset) > offsetWindow) continue;
+        const key = `${p.candFp.frame_index}:${p.refFp.frame_index}`;
+        const prev = pairKeyBest.get(key);
+        if (
+          !prev ||
+          p.distance < prev.distance ||
+          (p.distance === prev.distance &&
+            Math.abs(p.offsetSec - centerOffset) < Math.abs(prev.offsetSec - centerOffset))
+        ) {
+          pairKeyBest.set(key, p);
+        }
+      }
+      if (pairKeyBest.size === 0) return [];
+
+      // Keep top 3 lowest-distance candidate-to-reference options per candidate frame for fast exact DP
+      const byCand = new Map<number, PairMatch[]>();
+      for (const p of pairKeyBest.values()) {
+        const list = byCand.get(p.candFp.frame_index) || [];
+        list.push(p);
+        byCand.set(p.candFp.frame_index, list);
+      }
+      const candidatesForDp: PairMatch[] = [];
+      for (const list of byCand.values()) {
+        list.sort(
+          (a, b) =>
+            a.distance - b.distance ||
+            Math.abs(a.offsetSec - centerOffset) - Math.abs(b.offsetSec - centerOffset)
+        );
+        candidatesForDp.push(...list.slice(0, 3));
+      }
+
+      // Sort by strictly ascending candidate timestamp, then reference timestamp, then distance
+      candidatesForDp.sort(
+        (a, b) =>
+          a.candFp.timestamp_sec - b.candFp.timestamp_sec ||
+          a.candFp.frame_index - b.candFp.frame_index ||
+          a.refFp.timestamp_sec - b.refFp.timestamp_sec ||
+          a.distance - b.distance
+      );
+
+      const m = candidatesForDp.length;
+      const dpLen = new Array<number>(m).fill(1);
+      const dpDist = candidatesForDp.map(p => p.distance);
+      const dpOffDev = candidatesForDp.map(p => Math.abs(p.offsetSec - centerOffset));
+      const dpPrev = new Array<number>(m).fill(-1);
+
+      let bestEndIdx = 0;
+
+      for (let j = 0; j < m; j++) {
+        const pj = candidatesForDp[j];
+        for (let i = 0; i < j; i++) {
+          const pi = candidatesForDp[i];
+          // Enforce strictly distinct candidate & reference frames and strictly forward-moving timestamps
+          if (pj.candFp.frame_index === pi.candFp.frame_index) continue;
+          if (pj.refFp.frame_index === pi.refFp.frame_index) continue;
+          if (pj.candFp.timestamp_sec <= pi.candFp.timestamp_sec) continue;
+          if (pj.refFp.timestamp_sec <= pi.refFp.timestamp_sec) continue;
+          // Enforce step-level temporal offset coherence
+          if (Math.abs(pj.offsetSec - pi.offsetSec) > offsetWindow) continue;
+
+          const candLen = dpLen[i] + 1;
+          const candDist = dpDist[i] + pj.distance;
+          const candOffDev = dpOffDev[i] + Math.abs(pj.offsetSec - centerOffset);
+
           if (
-            !prev ||
-            p.distance < prev.distance ||
-            (p.distance === prev.distance &&
-              Math.abs(p.offsetSec - centerOffset) < Math.abs(prev.offsetSec - centerOffset))
+            candLen > dpLen[j] ||
+            (candLen === dpLen[j] && candDist < dpDist[j]) ||
+            (candLen === dpLen[j] && candDist === dpDist[j] && candOffDev < dpOffDev[j])
           ) {
-            uniqueCand.set(p.candFp.frame_index, p);
+            dpLen[j] = candLen;
+            dpDist[j] = candDist;
+            dpOffDev[j] = candOffDev;
+            dpPrev[j] = i;
           }
         }
-      }
-      const clusterList = Array.from(uniqueCand.values());
-      if (clusterList.length > maxClusterSize) {
-        maxClusterSize = clusterList.length;
-        bestOffset = centerOffset;
-        bestClusterMatches = clusterList;
-      }
-    }
 
-    // 2. Content-based visual matching across arbitrary offsets (handles shifted excerpts, replays, reordered clips)
-    // Prefer pairs that align with local offset clusters when distances are tied
-    const contentUniqueCand = new Map<number, PairMatch>();
-    for (const p of matchedPairs) {
-      const prev = contentUniqueCand.get(p.candFp.frame_index);
-      if (!prev) {
-        contentUniqueCand.set(p.candFp.frame_index, p);
-      } else {
-        const prevOffsetDiff = Math.abs(prev.offsetSec - bestOffset);
-        const currOffsetDiff = Math.abs(p.offsetSec - bestOffset);
         if (
-          p.distance < prev.distance ||
-          (p.distance === prev.distance && currOffsetDiff < prevOffsetDiff)
+          dpLen[j] > dpLen[bestEndIdx] ||
+          (dpLen[j] === dpLen[bestEndIdx] && dpDist[j] < dpDist[bestEndIdx]) ||
+          (dpLen[j] === dpLen[bestEndIdx] &&
+            dpDist[j] === dpDist[bestEndIdx] &&
+            dpOffDev[j] < dpOffDev[bestEndIdx])
         ) {
-          contentUniqueCand.set(p.candFp.frame_index, p);
+          bestEndIdx = j;
+        }
+      }
+
+      const chain: PairMatch[] = [];
+      let cur = bestEndIdx;
+      while (cur !== -1) {
+        chain.push(candidatesForDp[cur]);
+        cur = dpPrev[cur];
+      }
+      chain.reverse();
+      return chain;
+    };
+
+    const findBestCoherentSegment = (
+      pairsPool: PairMatch[]
+    ): { chain: PairMatch[]; centerOffset: number; avgDist: number } => {
+      if (pairsPool.length === 0) {
+        return { chain: [], centerOffset: 0, avgDist: 64 };
+      }
+      const offsetCenters = Array.from(
+        new Set(pairsPool.map(p => Math.round(p.offsetSec * 2) / 2))
+      );
+
+      let bestChain: PairMatch[] = [];
+      let bestCenter = 0;
+      let bestAvgDist = 64;
+
+      for (const center of offsetCenters) {
+        const chain = findBestMonotonicChainAtOffset(pairsPool, center);
+        if (chain.length === 0) continue;
+        const avgD = chain.reduce((s, x) => s + x.distance, 0) / chain.length;
+        if (
+          chain.length > bestChain.length ||
+          (chain.length === bestChain.length && avgD < bestAvgDist)
+        ) {
+          bestChain = chain;
+          bestCenter = center;
+          bestAvgDist = avgD;
+        }
+      }
+
+      if (bestChain.length > 0) {
+        bestCenter = Number(
+          (bestChain.reduce((s, x) => s + x.offsetSec, 0) / bestChain.length).toFixed(2)
+        );
+      }
+
+      return { chain: bestChain, centerOffset: bestCenter, avgDist: bestAvgDist };
+    };
+
+    // Extract primary coherent temporal segment AND any additional genuine coherent segments
+    // (each additional segment must independently contain >= 2 distinct forward-moving pairs).
+    // Scattered single-frame collisions at arbitrary offsets NEVER enter selectedSegments.
+    const selectedCoherentSegments: PairMatch[][] = [];
+    const claimedCandIndices = new Set<number>();
+
+    const primarySegmentResult = findBestCoherentSegment(matchedPairs);
+    let bestOffset = primarySegmentResult.centerOffset;
+    const bestClusterMatches: PairMatch[] =
+      primarySegmentResult.chain.length >= 2 ? primarySegmentResult.chain : [];
+
+    if (bestClusterMatches.length >= 2) {
+      selectedCoherentSegments.push(bestClusterMatches);
+      for (const m of bestClusterMatches) {
+        claimedCandIndices.add(m.candFp.frame_index);
+      }
+
+      // Discover additional coherent segments at other offsets (e.g., edited compilations, reordered cuts)
+      const MAX_COHERENT_SEGMENTS = 16;
+      while (selectedCoherentSegments.length < MAX_COHERENT_SEGMENTS) {
+        const remainingPool = matchedPairs.filter(p => !claimedCandIndices.has(p.candFp.frame_index));
+        if (remainingPool.length < 2) break;
+        const nextSeg = findBestCoherentSegment(remainingPool);
+        if (nextSeg.chain.length < 2) break;
+        selectedCoherentSegments.push(nextSeg.chain);
+        for (const m of nextSeg.chain) {
+          claimedCandIndices.add(m.candFp.frame_index);
         }
       }
     }
-    const contentMatches = Array.from(contentUniqueCand.values());
 
-    // Use contentMatches if non-linear replay/cut matching found more verified frames than a single fixed offset
-    const bestMatches = contentMatches.length > bestClusterMatches.length ? contentMatches : bestClusterMatches;
-    if (bestClusterMatches.length === 0 && contentMatches.length > 0) {
-      bestOffset = contentMatches[0].offsetSec;
-    }
-
-    bestMatches.sort((a, b) => a.candFp.timestamp_sec - b.candFp.timestamp_sec);
-
-    // 3. Duplicate / Static Frame Suppression:
-    // Mark consecutive or repeated static frames where candidate frames are visually identical (dist <= 1)
-    // and map to the same reference frame so static cards or frozen frames do not inflate match counts or confidence.
-    const deduplicatedMatches: PairMatch[] = [];
+    // 2. Duplicate / Static Frame Suppression & Diagnostic Fallback when NO coherent cluster exists
+    let bestMatches: PairMatch[] = [];
+    let deduplicatedMatches: PairMatch[] = [];
+    let suppressedStaticDupCount = 0;
     const distinctSceneHashes: string[] = [];
 
-    for (let i = 0; i < bestMatches.length; i++) {
-      const m = bestMatches[i];
-      let isStaticDup = false;
-      if (i > 0) {
-        const prev = bestMatches[i - 1];
-        const candDeltaDist = this.hammingDistance(m.candFp.phash_hex, prev.candFp.phash_hex);
-        if (candDeltaDist <= 1 && m.refFp.frame_index === prev.refFp.frame_index) {
-          isStaticDup = true;
+    if (selectedCoherentSegments.length > 0) {
+      // Combine only verified coherent multi-frame segments (never scattered random collisions)
+      bestMatches = selectedCoherentSegments
+        .flat()
+        .sort((a, b) => a.candFp.timestamp_sec - b.candFp.timestamp_sec);
+
+      for (let i = 0; i < bestMatches.length; i++) {
+        const m = bestMatches[i];
+        let isStaticDup = false;
+        if (i > 0) {
+          const prev = bestMatches[i - 1];
+          const candDeltaDist = this.hammingDistance(m.candFp.phash_hex, prev.candFp.phash_hex);
+          if (candDeltaDist <= 1 && m.refFp.frame_index === prev.refFp.frame_index) {
+            isStaticDup = true;
+          }
+        }
+        m.isDuplicateStaticFrame = isStaticDup;
+        if (!isStaticDup) {
+          deduplicatedMatches.push(m);
+        } else {
+          suppressedStaticDupCount++;
+        }
+
+        const isKnownScene = distinctSceneHashes.some(h => this.hammingDistance(h, m.candFp.phash_hex) <= 3);
+        if (!isKnownScene) {
+          distinctSceneHashes.push(m.candFp.phash_hex);
         }
       }
-      m.isDuplicateStaticFrame = isStaticDup;
-      if (!isStaticDup) {
-        deduplicatedMatches.push(m);
+    } else {
+      // No coherent forward-moving temporal segment of length >= 2 was found.
+      // Inspect raw collisions solely to count suppressed static duplicates and retain the
+      // single best diagnostic pair (guaranteed single-frame coincidence -> NO_MATCH).
+      const perCandBest = new Map<number, PairMatch>();
+      for (const p of matchedPairs) {
+        const prev = perCandBest.get(p.candFp.frame_index);
+        if (!prev || p.distance < prev.distance) {
+          perCandBest.set(p.candFp.frame_index, p);
+        }
+      }
+      const rawPerCand = Array.from(perCandBest.values()).sort(
+        (a, b) => a.candFp.timestamp_sec - b.candFp.timestamp_sec
+      );
+
+      // Count consecutive static/repeated-reference duplicate collisions for honest telemetry
+      for (let i = 1; i < rawPerCand.length; i++) {
+        const curr = rawPerCand[i];
+        const prev = rawPerCand[i - 1];
+        const candDeltaDist = this.hammingDistance(curr.candFp.phash_hex, prev.candFp.phash_hex);
+        if (candDeltaDist <= 1 && curr.refFp.frame_index === prev.refFp.frame_index) {
+          curr.isDuplicateStaticFrame = true;
+          suppressedStaticDupCount++;
+        }
       }
 
-      const isKnownScene = distinctSceneHashes.some(h => this.hammingDistance(h, m.candFp.phash_hex) <= 3);
-      if (!isKnownScene) {
-        distinctSceneHashes.push(m.candFp.phash_hex);
+      // Retain only the single lowest-distance pair as a non-confirming diagnostic reference
+      const sortedByDist = [...rawPerCand].sort((a, b) => a.distance - b.distance);
+      if (sortedByDist.length > 0) {
+        const topSingle = sortedByDist[0];
+        topSingle.isDuplicateStaticFrame = false;
+        bestMatches = [topSingle];
+        deduplicatedMatches = [topSingle];
+        bestOffset = topSingle.offsetSec;
+        distinctSceneHashes.push(topSingle.candFp.phash_hex);
       }
     }
 
-    const suppressedStaticDupCount = bestMatches.filter(m => m.isDuplicateStaticFrame).length;
-
-    // Compute unique matched frame sets across R and C
-    const uniqueMatchedCandIndices = new Set<number>(bestMatches.map(m => m.candFp.frame_index));
+    // Compute unique matched frame sets across R and C from verified deduplicated matches
+    const uniqueMatchedCandIndices = new Set<number>(deduplicatedMatches.map(m => m.candFp.frame_index));
     const uniqueMatchedRefIndices = new Set<number>(deduplicatedMatches.map(m => m.refFp.frame_index));
     // If candidate has coarser sampling interval than reference (e.g. candidate sampled every 5s, reference every 1s)
-    // and we have a multi-frame sequence match, also count reference frames within threshold along the verified offset corridor
-    if (candInterval > refInterval * 1.25 && deduplicatedMatches.length >= 2) {
+    // and we have a verified coherent multi-frame sequence match, also credit intermediate reference frames along the verified corridor
+    if (
+      selectedCoherentSegments.length > 0 &&
+      candInterval > refInterval * 1.25 &&
+      deduplicatedMatches.length >= 2
+    ) {
+      const segMinRefTs = Math.min(...bestClusterMatches.map(m => m.refFp.timestamp_sec));
+      const segMaxRefTs = Math.max(...bestClusterMatches.map(m => m.refFp.timestamp_sec));
       for (const p of matchedPairs) {
-        if (Math.abs(p.offsetSec - bestOffset) <= offsetWindow) {
+        if (
+          Math.abs(p.offsetSec - bestOffset) <= offsetWindow &&
+          p.refFp.timestamp_sec >= segMinRefTs &&
+          p.refFp.timestamp_sec <= segMaxRefTs
+        ) {
           uniqueMatchedRefIndices.add(p.refFp.frame_index);
         }
       }
@@ -3641,39 +4240,56 @@ export class FingerprintEngine {
       ? Math.min(100, Number(((uniqueCandMatchedCount / totalCandFrames) * 100).toFixed(2)))
       : 0;
 
-    // 4. Segment Clustering into MatchedTimelineSegment[]
+    // 4. Segment Clustering into MatchedTimelineSegment[] directly from verified coherent segments
     const matchedSegments: MatchedTimelineSegment[] = [];
     const maxCandGapSec = Math.max(8.0, candInterval * 3.5);
     const segmentOffsetTol = Math.max(3.5, Math.max(refInterval, candInterval) * 1.75);
 
-    let currentGroup: PairMatch[] = [];
-    for (const m of bestMatches) {
-      if (currentGroup.length === 0) {
-        currentGroup.push(m);
-      } else {
-        const prev = currentGroup[currentGroup.length - 1];
-        const candGap = m.candFp.timestamp_sec - prev.candFp.timestamp_sec;
-        const groupAvgOffset = currentGroup.reduce((s, x) => s + x.offsetSec, 0) / currentGroup.length;
-        if (candGap <= maxCandGapSec && Math.abs(m.offsetSec - groupAvgOffset) <= segmentOffsetTol) {
-          currentGroup.push(m);
-        } else {
-          matchedSegments.push(this.buildTimelineSegment(currentGroup, matchedSegments.length + 1, refInterval, candInterval));
-          currentGroup = [m];
+    if (selectedCoherentSegments.length > 0) {
+      for (const segChain of selectedCoherentSegments) {
+        let currentGroup: PairMatch[] = [];
+        for (const m of segChain) {
+          if (currentGroup.length === 0) {
+            currentGroup.push(m);
+          } else {
+            const prev = currentGroup[currentGroup.length - 1];
+            const candGap = m.candFp.timestamp_sec - prev.candFp.timestamp_sec;
+            if (candGap <= maxCandGapSec) {
+              currentGroup.push(m);
+            } else {
+              matchedSegments.push(
+                this.buildTimelineSegment(currentGroup, matchedSegments.length + 1, refInterval, candInterval)
+              );
+              currentGroup = [m];
+            }
+          }
+        }
+        if (currentGroup.length > 0) {
+          matchedSegments.push(
+            this.buildTimelineSegment(currentGroup, matchedSegments.length + 1, refInterval, candInterval)
+          );
         }
       }
-    }
-    if (currentGroup.length > 0) {
-      matchedSegments.push(this.buildTimelineSegment(currentGroup, matchedSegments.length + 1, refInterval, candInterval));
+    } else if (bestMatches.length > 0) {
+      matchedSegments.push(
+        this.buildTimelineSegment(bestMatches, 1, refInterval, candInterval)
+      );
     }
 
     // Sort segments by matched_pair_count DESC, then avg_similarity_pct DESC
     matchedSegments.sort((a, b) => b.matched_pair_count - a.matched_pair_count || b.avg_similarity_pct - a.avg_similarity_pct);
 
+    const coherentMultiFrameSegments = matchedSegments.filter(
+      s => s.unique_candidate_frames >= 2 && s.unique_reference_frames >= 2
+    );
     const isReorderedOrEdited =
-      matchedSegments.length >= 2 &&
-      Math.abs(matchedSegments[0].temporal_offset_sec - matchedSegments[1].temporal_offset_sec) > segmentOffsetTol;
+      coherentMultiFrameSegments.length >= 2 &&
+      Math.abs(
+        coherentMultiFrameSegments[0].temporal_offset_sec -
+          coherentMultiFrameSegments[1].temporal_offset_sec
+      ) > segmentOffsetTol;
 
-    // 5. Distinguish single-frame or unclustered scattered coincidence from verified multi-frame sequence match
+    // 5. Strict Temporal Coherence Verification
     const activeSet = deduplicatedMatches.length > 0 ? deduplicatedMatches : bestMatches;
     const distances = activeSet.map(m => m.distance);
     const avgDist = distances.length > 0
@@ -3681,79 +4297,242 @@ export class FingerprintEngine {
       : 64;
     const minDist = distances.length > 0 ? Math.min(...distances) : 64;
 
-    const hasCoherentTemporalCluster = bestClusterMatches.length >= 2;
-    const hasHighPrecisionNonLinearLock =
-      deduplicatedMatches.length >= 2 && (minDist <= 8 && avgDist <= 10.5);
-
     const effectiveSequenceCount = deduplicatedMatches.length;
-    const isScatteredLowPrecisionCollision =
-      !hasCoherentTemporalCluster && !hasHighPrecisionNonLinearLock;
+    const hasCoherentTemporalCluster =
+      selectedCoherentSegments.length > 0 &&
+      bestClusterMatches.length >= 2 &&
+      uniqueCandMatchedCount >= 2 &&
+      uniqueRefMatchedCount >= 2;
 
     const isSingleFrameCoincidence =
-      uniqueCandMatchedCount === 1 ||
-      effectiveSequenceCount === 1 ||
-      (distinctSceneHashes.length === 1 && uniqueRefMatchedCount === 1) ||
-      isScatteredLowPrecisionCollision;
+      !hasCoherentTemporalCluster ||
+      uniqueCandMatchedCount < 2 ||
+      uniqueRefMatchedCount < 2 ||
+      effectiveSequenceCount < 2 ||
+      (distinctSceneHashes.length === 1 && uniqueRefMatchedCount === 1);
 
-    const baseSimilarity = Math.max(0, 1 - avgDist / 64);
-    const effectiveDenom = Math.max(2, Math.min(totalCandFrames, totalRefFrames, 10));
-    const coverageRatio = Math.min(1.0, effectiveSequenceCount / effectiveDenom);
+    // 6. Evidence-Based Confidence Formula (no artificial 10-frame denominator cap)
+    // Balances:
+    //   - visualPrecision: perceptual sharpness penalizing borderline near-threshold distances
+    //   - proportionalCoverage: true coverage against full candidate or reference length
+    //   - sequenceDepth: smooth asymptotic growth with coherent matched frame count
+    //   - sequenceMultiplier: conservative scaling for very small coherent frame counts
+    const rawLinearSim = Math.max(0, 1 - avgDist / 64);
+    const distQuality = Math.max(
+      0,
+      1 - Math.pow(avgDist / Math.max(threshold + 6, 18), 1.6) * 0.45
+    );
+    const visualPrecision = rawLinearSim * distQuality;
+
+    const trueCandCov = uniqueCandMatchedCount / Math.max(1, totalCandFrames);
+    const trueRefCov = uniqueRefMatchedCount / Math.max(1, totalRefFrames);
+    const proportionalCoverage = Math.max(trueCandCov, trueRefCov);
+    const sequenceDepth = 1 - Math.exp(-effectiveSequenceCount / 5.0);
+
+    const strongerSupport = Math.max(proportionalCoverage, sequenceDepth);
+    const weakerSupport = Math.min(proportionalCoverage, sequenceDepth);
+    const evidenceSupport = Math.min(1.0, 0.82 * strongerSupport + 0.18 * weakerSupport);
+
     const sequenceMultiplier =
       isSingleFrameCoincidence
         ? 0.35
-        : effectiveSequenceCount >= 3
+        : effectiveSequenceCount >= 5
         ? 1.0
-        : effectiveSequenceCount >= 2
-        ? 0.85
-        : 0.5;
+        : effectiveSequenceCount === 4
+        ? 0.95
+        : effectiveSequenceCount === 3
+        ? 0.88
+        : effectiveSequenceCount === 2
+        ? 0.72
+        : 0.45;
 
-    const rawVisualConfidence = Number((baseSimilarity * coverageRatio * sequenceMultiplier).toFixed(4));
-    // Stage 5 Multi-Modal Forensic Alignment:
-    // Combine independent visual and acoustic sequence matches when both are available.
+    let rawVisualConfidence = Number((visualPrecision * evidenceSupport * sequenceMultiplier).toFixed(4));
+    if (isStaticPreviewCandidate) {
+      // Static thumbnails, filmstrips, and sparse previews cannot independently establish full-media forensic confidence
+      rawVisualConfidence = Math.min(rawVisualConfidence, 0.42);
+    }
+
+    // Priority 3C: Evaluate independent visual-only qualification BEFORE any multimodal bonus.
+    // A multimodal bonus must NEVER push otherwise insufficient visual evidence over the 0.45 threshold.
+    const visualOnlyIsMatch =
+      !isStaticPreviewCandidate &&
+      !isSingleFrameCoincidence &&
+      hasCoherentTemporalCluster &&
+      effectiveSequenceCount >= minMatched &&
+      rawVisualConfidence >= 0.45;
+
+    // Priority 3C Multi-Modal Temporal Alignment & Safeguards:
+    // - Confirm audio satisfies Priority 3A coherence and Priority 3B calibrated confidence.
+    // - Compare visual and audio segments for offset compatibility (<= 6.0s) and timeline overlap,
+    //   supporting legitimate edited compilations with multiple distinct offset pairs without merging
+    //   unrelated segments.
+    // - Never grant a multimodal bonus or MULTIMODAL label when visual/audio offsets conflict.
+    // - Distinguish static/unavailable video from decoded video that contradicts audio evidence.
+    const MULTIMODAL_OFFSET_TOLERANCE_SEC = 6.0;
     const hasConfirmedAudioMatch = Boolean(
       audioMetrics?.has_audio &&
       audioMetrics.audio_match_status === 'MATCHED' &&
-      (audioMetrics.matched_segments_count ?? 0) >= 2
+      (audioMetrics.matched_segments_count ?? 0) >= 2 &&
+      (audioMetrics.audio_confidence_score ?? 0) >= 0.30
     );
-    const hasAlignedAudioEvidence = Boolean(
-      !isSingleFrameCoincidence &&
-      hasConfirmedAudioMatch &&
-      Math.abs((audioMetrics?.best_temporal_offset_sec ?? 0) - bestOffset) <= 6
-    );
-    const multiModalBonus = hasAlignedAudioEvidence ? 0.08 : (!isSingleFrameCoincidence && hasConfirmedAudioMatch ? 0.04 : 0);
-    const combinedVisualPlusAudioConfidence = Number(Math.min(0.99, rawVisualConfidence + multiModalBonus).toFixed(4));
-    const visualOnlyIsMatch = !isSingleFrameCoincidence && effectiveSequenceCount >= minMatched && combinedVisualPlusAudioConfidence >= 0.45;
-    const audioRescuesWeakVisual = !visualOnlyIsMatch && isStrongIndependentAudioMatch;
 
-    const calculatedConfidence = audioRescuesWeakVisual
-      ? Math.max(combinedVisualPlusAudioConfidence, audioMetrics?.audio_confidence_score ?? 0)
+    const alignedSegmentPairs: NonNullable<AudioMatchMetrics['multimodal_aligned_segment_pairs']> = [];
+    if (visualOnlyIsMatch && hasConfirmedAudioMatch && audioMetrics) {
+      const audioSegs = audioMetrics.matched_audio_segments || [];
+      if (coherentMultiFrameSegments.length > 0 && audioSegs.length > 0) {
+        const candidatePairs: Array<{
+          visual_segment_id: string;
+          audio_segment_index: number;
+          visual_offset_sec: number;
+          audio_offset_sec: number;
+          offset_diff_sec: number;
+        }> = [];
+        for (const vSeg of coherentMultiFrameSegments) {
+          for (const aSeg of audioSegs) {
+            const offsetDiff = Math.abs(vSeg.temporal_offset_sec - aSeg.offset_sec);
+            if (offsetDiff > MULTIMODAL_OFFSET_TOLERANCE_SEC) continue;
+            const candIntervalsOverlap =
+              vSeg.candidate_start_sec <= aSeg.candidate_end_sec + MULTIMODAL_OFFSET_TOLERANCE_SEC &&
+              aSeg.candidate_start_sec <= vSeg.candidate_end_sec + MULTIMODAL_OFFSET_TOLERANCE_SEC;
+            const refIntervalsOverlap =
+              vSeg.reference_start_sec <= aSeg.reference_end_sec + MULTIMODAL_OFFSET_TOLERANCE_SEC &&
+              aSeg.reference_start_sec <= vSeg.reference_end_sec + MULTIMODAL_OFFSET_TOLERANCE_SEC;
+            if (!candIntervalsOverlap || !refIntervalsOverlap) continue;
+            candidatePairs.push({
+              visual_segment_id: vSeg.segment_id,
+              audio_segment_index: aSeg.segment_index,
+              visual_offset_sec: vSeg.temporal_offset_sec,
+              audio_offset_sec: aSeg.offset_sec,
+              offset_diff_sec: Number(offsetDiff.toFixed(2))
+            });
+          }
+        }
+        candidatePairs.sort((a, b) => a.offset_diff_sec - b.offset_diff_sec);
+        const usedVisualSegs = new Set<string>();
+        const usedAudioSegs = new Set<number>();
+        for (const pair of candidatePairs) {
+          if (usedVisualSegs.has(pair.visual_segment_id) || usedAudioSegs.has(pair.audio_segment_index)) {
+            continue;
+          }
+          usedVisualSegs.add(pair.visual_segment_id);
+          usedAudioSegs.add(pair.audio_segment_index);
+          alignedSegmentPairs.push(pair);
+        }
+      } else {
+        const primaryOffsetDiff = Math.abs((audioMetrics.best_temporal_offset_sec ?? 0) - bestOffset);
+        if (primaryOffsetDiff <= MULTIMODAL_OFFSET_TOLERANCE_SEC) {
+          alignedSegmentPairs.push({
+            visual_segment_id: coherentMultiFrameSegments[0]?.segment_id || 'segment_1',
+            audio_segment_index: 1,
+            visual_offset_sec: bestOffset,
+            audio_offset_sec: audioMetrics.best_temporal_offset_sec ?? 0,
+            offset_diff_sec: Number(primaryOffsetDiff.toFixed(2))
+          });
+        }
+      }
+    }
+
+    const hasAlignedAudioEvidence = visualOnlyIsMatch && hasConfirmedAudioMatch && alignedSegmentPairs.length > 0;
+    const hasMultimodalOffsetConflict = visualOnlyIsMatch && hasConfirmedAudioMatch && alignedSegmentPairs.length === 0;
+
+    // Grant multimodal bonus ONLY when visual evidence independently qualifies AND offsets are aligned.
+    // Unaligned / contradictory audio receives 0 bonus (previous +0.04 unaligned bonus removed).
+    const multiModalBonus = hasAlignedAudioEvidence ? 0.08 : 0;
+
+    // Independent audio override when visual evidence did not qualify:
+    // - Static preview / non-decoded video: strong independent audio (>=3 segs, >=0.55) may confirm.
+    // - Decoded video available but insufficient/contradictory: require indisputable sustained audio
+    //   (>=5 segs, >=0.75 confidence, <=10 avg dist, <=6 min dist).
+    const audioRescuesWeakVisual =
+      !visualOnlyIsMatch &&
+      (isStaticPreviewCandidate ? isStrongIndependentAudioMatch : isIndisputableIndependentAudioMatch);
+
+    let multimodalAlignmentStatus: AudioMatchMetrics['multimodal_alignment_status'] = 'NOT_APPLICABLE';
+    let multimodalAlignmentWarning: string | undefined;
+
+    if (hasAlignedAudioEvidence) {
+      multimodalAlignmentStatus = 'ALIGNED';
+    } else if (hasMultimodalOffsetConflict && audioMetrics) {
+      multimodalAlignmentStatus = 'OFFSET_CONFLICT';
+      const audioBestOff = audioMetrics.best_temporal_offset_sec ?? 0;
+      const offsetDivergence = Math.abs(audioBestOff - bestOffset);
+      multimodalAlignmentWarning =
+        `Multimodal temporal alignment conflict: visual match offset (${bestOffset >= 0 ? '+' : ''}${bestOffset.toFixed(1)}s) and audio match offset (${audioBestOff >= 0 ? '+' : ''}${audioBestOff.toFixed(1)}s) are temporally incompatible (divergence ${offsetDivergence.toFixed(1)}s > ${MULTIMODAL_OFFSET_TOLERANCE_SEC.toFixed(1)}s tolerance or non-overlapping timelines). Multimodal bonus withheld and MULTIMODAL label suppressed; verdict relies on valid independent visual evidence.`;
+    } else if (visualOnlyIsMatch) {
+      multimodalAlignmentStatus = 'VISUAL_ONLY';
+    } else if (audioRescuesWeakVisual || (isStaticPreviewCandidate && isModerateIndependentAudioMatch)) {
+      multimodalAlignmentStatus = 'AUDIO_ONLY';
+      if (!isStaticPreviewCandidate && audioRescuesWeakVisual && audioMetrics) {
+        multimodalAlignmentWarning =
+          `Decoded video frames (${candidateFps.length}) did not independently establish a visual lock (raw visual confidence ${(rawVisualConfidence * 100).toFixed(1)}%), but sustained high-confidence acoustic evidence (${audioMetrics.matched_segments_count} segments, ${((audioMetrics.audio_confidence_score ?? 0) * 100).toFixed(1)}% confidence) independently matched.`;
+      }
+    } else if (!isStaticPreviewCandidate && hasConfirmedAudioMatch && audioMetrics) {
+      multimodalAlignmentStatus = 'NOT_APPLICABLE';
+      multimodalAlignmentWarning =
+        `Audio override blocked: ${audioMetrics.matched_segments_count ?? 0} matched audio segment(s) (${((audioMetrics.audio_confidence_score ?? 0) * 100).toFixed(1)}% confidence, avg dist ${audioMetrics.avg_audio_hamming_dist ?? 64}/64 bits) are insufficient to override insufficient/contradictory decoded video (raw visual confidence ${(rawVisualConfidence * 100).toFixed(1)}%).`;
+    }
+
+    const calculatedConfidence = hasAlignedAudioEvidence
+      ? Number(
+          Math.min(
+            0.99,
+            Math.max(rawVisualConfidence + multiModalBonus, audioMetrics?.audio_confidence_score ?? 0)
+          ).toFixed(4)
+        )
+      : visualOnlyIsMatch
+      ? rawVisualConfidence
+      : audioRescuesWeakVisual
+      ? Number((audioMetrics?.audio_confidence_score ?? 0).toFixed(4))
+      : isStaticPreviewCandidate
+      ? Math.min(0.42, rawVisualConfidence)
       : isSingleFrameCoincidence
-      ? Math.min(0.38, combinedVisualPlusAudioConfidence)
-      : combinedVisualPlusAudioConfidence;
+      ? Math.min(0.35, rawVisualConfidence)
+      : rawVisualConfidence;
 
     const isMatch = visualOnlyIsMatch || audioRescuesWeakVisual;
     const resolvedModality: AudioMatchMetrics['verification_modality'] =
-      visualOnlyIsMatch && hasConfirmedAudioMatch
+      hasAlignedAudioEvidence
         ? 'MULTIMODAL'
         : visualOnlyIsMatch
         ? 'VISUAL_ONLY'
-        : isModerateIndependentAudioMatch
+        : audioRescuesWeakVisual || (isStaticPreviewCandidate && isModerateIndependentAudioMatch)
         ? 'AUDIO_ONLY'
         : 'NONE';
+
     const finalizedAudioMetrics: AudioMatchMetrics | undefined = audioMetrics
       ? {
           ...audioMetrics,
-          verification_modality: resolvedModality
+          verification_modality: resolvedModality,
+          multimodal_alignment_status: multimodalAlignmentStatus,
+          multimodal_alignment_warning: multimodalAlignmentWarning,
+          multimodal_bonus_applied: multiModalBonus,
+          multimodal_aligned_segment_pairs:
+            alignedSegmentPairs.length > 0 ? alignedSegmentPairs : undefined,
+          visual_only_is_match: visualOnlyIsMatch,
+          visual_only_confidence_score: rawVisualConfidence
         }
       : undefined;
 
     // Distinguish match classifications: FULL_COPY, PARTIAL_REUSE, EDITED_CLIP, UNCERTAIN_MATCH, NO_MATCH
     let matchClassification: MatchClassification = 'NO_MATCH';
-    if (isSingleFrameCoincidence) {
-      matchClassification = 'UNCERTAIN_MATCH';
+    if (isStaticPreviewCandidate && !audioRescuesWeakVisual) {
+      matchClassification = bestMatches.length >= 1 && minDist <= threshold ? 'UNCERTAIN_MATCH' : 'NO_MATCH';
+    } else if (isSingleFrameCoincidence && !audioRescuesWeakVisual) {
+      matchClassification = bestMatches.length >= 1 ? 'UNCERTAIN_MATCH' : 'NO_MATCH';
+    } else if (audioRescuesWeakVisual) {
+      matchClassification =
+        (audioMetrics?.candidate_audio_coverage_pct ?? 0) >= 70 &&
+        (audioMetrics?.reference_audio_coverage_pct ?? 0) >= 70
+          ? 'FULL_COPY'
+          : 'PARTIAL_REUSE';
     } else if (isReorderedOrEdited && isMatch) {
       matchClassification = 'EDITED_CLIP';
-    } else if (calculatedConfidence >= 0.80 && candidateCoveragePct >= 70 && referenceCoveragePct >= 70 && effectiveSequenceCount >= 4) {
+    } else if (
+      calculatedConfidence >= 0.80 &&
+      candidateCoveragePct >= 70 &&
+      referenceCoveragePct >= 70 &&
+      effectiveSequenceCount >= 4
+    ) {
       matchClassification = 'FULL_COPY';
     } else if (isMatch && (candidateCoveragePct >= 50 || effectiveSequenceCount >= 2)) {
       matchClassification = 'PARTIAL_REUSE';
@@ -4321,23 +5100,38 @@ export class FingerprintEngine {
       researchEval.identity_relationship === 'UNRELATED_CONTENT' ||
       researchEval.identity_relationship === 'DIFFERENT_EPISODE_OR_ITEM';
 
-    const isStaticPreviewOnly =
-      candidate.media_type === 'HTML_PLAYER' &&
-      !candidate.file_path &&
-      candidateFps.length <= 4;
+    const staticPreviewAssessment = this.classifyCandidateFrameEvidenceSource({
+      candidate,
+      candidateFps,
+      candidateDurationSec: candidate.media_duration_sec
+    });
+    const isStaticPreviewOnly = staticPreviewAssessment.isStaticPreviewOnly;
+
+    const effectiveVisualConfidence =
+      audioMatch?.visual_only_confidence_score !== undefined
+        ? audioMatch.visual_only_confidence_score
+        : confidenceScore;
+
+    const visualIndependentlyConfirmed =
+      audioMatch?.visual_only_is_match !== undefined
+        ? audioMatch.visual_only_is_match && !isStaticPreviewOnly
+        : !isStaticPreviewOnly && matchedFramesCount >= 2 && effectiveVisualConfidence >= 0.45;
+
+    const hasDecodedVideoAvailable =
+      !isStaticPreviewOnly && candidateFps.length > 0 && refHasValidFrames;
 
     const hasIndisputableDecodedVideoLock =
       !isStaticPreviewOnly &&
       matchedFramesCount >= 4 &&
       minHammingDist <= 4 &&
-      confidenceScore >= 0.75;
+      effectiveVisualConfidence >= 0.75;
 
     const hasAudioMatchConfirmed = Boolean(
       audioMatch?.has_audio &&
       audioMatch.audio_match_status === 'MATCHED' &&
       (audioMatch.matched_segments_count ?? 0) >= 3 &&
       (audioMatch.audio_confidence_score ?? 0) >= 0.55 &&
-      (audioMatch.avg_audio_hamming_dist ?? 64) <= 14
+      (audioMatch.avg_audio_hamming_dist ?? 64) <= 14.0
     );
     const hasModerateAudioMatch = Boolean(
       audioMatch?.has_audio &&
@@ -4348,9 +5142,14 @@ export class FingerprintEngine {
     const hasIndisputableAudioLock = Boolean(
       hasAudioMatchConfirmed &&
       (audioMatch?.matched_segments_count ?? 0) >= 5 &&
+      (audioMatch?.avg_audio_hamming_dist ?? 64) <= 10.0 &&
       (audioMatch?.min_audio_hamming_dist ?? 64) <= 6 &&
       (audioMatch?.audio_confidence_score ?? 0) >= 0.75
     );
+
+    if (audioMatch?.multimodal_alignment_warning) {
+      uncertaintyReasons.push(audioMatch.multimodal_alignment_warning);
+    }
 
     if (candidateFps.length === 0 && !hasModerateAudioMatch) {
       overallAssessment = 'INSUFFICIENT_EVIDENCE';
@@ -4367,19 +5166,47 @@ export class FingerprintEngine {
       uncertaintyReasons.push(
         `Target reference "${reference.title}" is in ${reference.status} state with 0 reference fingerprints. Candidate keyframes and metadata signals are preserved, but visual frame matching requires an authorized reference master video.`
       );
-    } else if (matchedFramesCount >= 2 && confidenceScore >= 0.45) {
-      if (hasIdentityConflict && !hasIndisputableDecodedVideoLock && !hasIndisputableAudioLock) {
+    } else if (isStaticPreviewOnly && !hasAudioMatchConfirmed) {
+      // Static thumbnails, filmstrips, and sparse preview images MUST NOT independently establish MATCH_FOUND.
+      // Preserve preview images and metadata for investigation, escalating at most to POSSIBLE_MATCH.
+      if (
+        !hasIdentityConflict &&
+        ((matchedFramesCount >= 2 && minHammingDist <= 10) ||
+          (researchEval.identity_relationship === 'EXACT_TARGET_MATCH' &&
+            matchedFramesCount >= 1 &&
+            minHammingDist <= 8) ||
+          (metadataRelevanceScore >= 0.80 &&
+            (visualSimilarityScore ?? 0) >= 0.55 &&
+            (reference.asset_type === 'LIVE_SPORTS' || candidate.is_live_stream || candFixtures.length > 0)))
+      ) {
+        overallAssessment = 'POSSIBLE_MATCH';
+        uncertaintyReasons.push(
+          staticPreviewAssessment.reasons[0] ||
+            `Candidate (${candidate.platform || candidate.domain}) only provided ${candidateFps.length} static preview/filmstrip image(s); full video stream match is not confirmed.`
+        );
+        uncertaintyReasons.push(
+          'Preview imagery and contextual metadata are preserved for investigation, but static preview images and metadata alone do not establish copyright infringement without temporally sampled video or verified audio.'
+        );
+      } else {
+        overallAssessment = 'NO_MATCH_FOUND';
+        uncertaintyReasons.push(
+          staticPreviewAssessment.reasons[0] ||
+            `Only static preview/filmstrip images (${candidateFps.length}) were accessible and no corroborated match was established.`
+        );
+        if (hasIdentityConflict && researchEval.contradictory_evidence.length > 0) {
+          uncertaintyReasons.push(researchEval.contradictory_evidence[0]);
+        }
+      }
+    } else if (visualIndependentlyConfirmed) {
+      const hasAlignedIndisputableAudio =
+        hasIndisputableAudioLock && audioMatch?.multimodal_alignment_status === 'ALIGNED';
+      if (hasIdentityConflict && !hasIndisputableDecodedVideoLock && !hasAlignedIndisputableAudio) {
         overallAssessment =
           researchEval.identity_relationship === 'UNRELATED_CONTENT' && minHammingDist > 8
             ? 'NO_MATCH_FOUND'
             : 'POSSIBLE_MATCH';
         uncertaintyReasons.push(
           `Blocked automatic match confirmation due to conflicting content identity (${researchEval.identity_relationship}): ${researchEval.contradictory_evidence[0] || researchEval.ranking_explanation}`
-        );
-      } else if (isStaticPreviewOnly && !hasAudioMatchConfirmed && (minHammingDist > 6 || confidenceScore < 0.65)) {
-        overallAssessment = 'POSSIBLE_MATCH';
-        uncertaintyReasons.push(
-          `Candidate is an embedded web player (${candidate.platform || candidate.domain}) where only ${candidateFps.length} static preview thumbnails were accessible (min Hamming distance ${minHammingDist} bits). Provisional review required; full video stream match is not confirmed.`
         );
       } else {
         overallAssessment = 'MATCH_FOUND';
@@ -4390,28 +5217,67 @@ export class FingerprintEngine {
         }
       }
     } else if (hasAudioMatchConfirmed) {
-      // Independent audio verification confirmed a coherent acoustic match even without visual lock
-      if (hasIdentityConflict && !hasIndisputableAudioLock) {
-        overallAssessment = 'POSSIBLE_MATCH';
-        uncertaintyReasons.push(
-          `Independent acoustic matching detected ${audioMatch?.matched_segments_count} aligned segments (${audioMatch?.audio_similarity_pct.toFixed(1)}% similarity), held at POSSIBLE_MATCH due to conflicting metadata identity (${researchEval.identity_relationship}).`
-        );
+      // Priority 3C: Tighten independent audio overrides.
+      // - Never auto-confirm MATCH_FOUND via audio alone when content identity conflicts.
+      // - Distinguish unavailable/static-preview video from decoded video that contradicts audio.
+      if (hasIdentityConflict) {
+        if (hasDecodedVideoAvailable && !hasIndisputableAudioLock) {
+          overallAssessment = 'NO_MATCH_FOUND';
+          uncertaintyReasons.push(
+            `Blocked audio-only match: acoustic match (${audioMatch?.matched_segments_count} segments, ${((audioMatch?.audio_confidence_score ?? 0) * 100).toFixed(1)}% confidence) is contradicted by both decoded video (${candidateFps.length} frames) and conflicting content identity (${researchEval.identity_relationship}).`
+          );
+        } else {
+          overallAssessment = 'POSSIBLE_MATCH';
+          uncertaintyReasons.push(
+            `Independent acoustic matching detected ${audioMatch?.matched_segments_count} coherent segments (${audioMatch?.audio_similarity_pct.toFixed(1)}% similarity, ${((audioMatch?.audio_confidence_score ?? 0) * 100).toFixed(1)}% confidence), held at POSSIBLE_MATCH for human review due to conflicting content identity (${researchEval.identity_relationship})${hasDecodedVideoAvailable ? ' and non-matching decoded video' : ''}.`
+          );
+        }
+      } else if (hasDecodedVideoAvailable) {
+        // Decoded video stream was available and did NOT match reference frames (contradictory visual evidence).
+        if (hasIndisputableAudioLock) {
+          overallAssessment = 'MATCH_FOUND';
+          uncertaintyReasons.push(
+            `Confirmed via sustained indisputable acoustic sequence alignment (${audioMatch?.matched_segments_count} segments, ${audioMatch?.matched_duration_sec.toFixed(1)}s matched at offset ${(audioMatch?.best_temporal_offset_sec ?? 0) >= 0 ? '+' : ''}${(audioMatch?.best_temporal_offset_sec ?? 0).toFixed(1)}s, ${audioMatch?.audio_similarity_pct.toFixed(1)}% similarity, avg dist ${audioMatch?.avg_audio_hamming_dist}/64 bits) despite non-matching decoded video frames.`
+          );
+        } else if (
+          (audioMatch?.matched_segments_count ?? 0) >= 4 &&
+          (audioMatch?.audio_confidence_score ?? 0) >= 0.60 &&
+          (audioMatch?.avg_audio_hamming_dist ?? 64) <= 12.0
+        ) {
+          overallAssessment = 'POSSIBLE_MATCH';
+          uncertaintyReasons.push(
+            `Independent acoustic analysis detected ${audioMatch?.matched_segments_count} segments (${((audioMatch?.audio_confidence_score ?? 0) * 100).toFixed(1)}% confidence), held at POSSIBLE_MATCH because decoded video (${candidateFps.length} frames) did not corroborate the match.`
+          );
+        } else {
+          overallAssessment = 'NO_MATCH_FOUND';
+          uncertaintyReasons.push(
+            `Rejected weak/borderline audio override (${audioMatch?.matched_segments_count} segments, ${((audioMatch?.audio_confidence_score ?? 0) * 100).toFixed(1)}% confidence) because decoded video (${candidateFps.length} frames) contradicted the match.`
+          );
+        }
       } else {
+        // Video is genuinely unavailable (or static preview only): preserve legitimate independent audio-only confirmation.
         overallAssessment = 'MATCH_FOUND';
         uncertaintyReasons.push(
-          `Confirmed via independent acoustic fingerprint sequence alignment (${audioMatch?.matched_segments_count} segments, ${audioMatch?.matched_duration_sec.toFixed(1)}s matched at offset ${(audioMatch?.best_temporal_offset_sec ?? 0) >= 0 ? '+' : ''}${(audioMatch?.best_temporal_offset_sec ?? 0).toFixed(1)}s, ${audioMatch?.audio_similarity_pct.toFixed(1)}% similarity) without requiring visual frame lock.`
+          `Confirmed via independent acoustic fingerprint sequence alignment (${audioMatch?.matched_segments_count} segments, ${audioMatch?.matched_duration_sec.toFixed(1)}s matched at offset ${(audioMatch?.best_temporal_offset_sec ?? 0) >= 0 ? '+' : ''}${(audioMatch?.best_temporal_offset_sec ?? 0).toFixed(1)}s, ${audioMatch?.audio_similarity_pct.toFixed(1)}% similarity) while decoded video was unavailable.`
         );
       }
     } else if (hasModerateAudioMatch) {
-      overallAssessment = 'POSSIBLE_MATCH';
-      uncertaintyReasons.push(
-        `Independent acoustic analysis detected a partial audio match (${audioMatch?.matched_segments_count} segments, ${audioMatch?.matched_duration_sec.toFixed(1)}s, ${audioMatch?.audio_similarity_pct.toFixed(1)}% similarity); visual sequence did not lock.`
-      );
+      if (hasDecodedVideoAvailable || hasIdentityConflict) {
+        overallAssessment = 'NO_MATCH_FOUND';
+        uncertaintyReasons.push(
+          `Rejected moderate/weak audio match (${audioMatch?.matched_segments_count} segments, ${((audioMatch?.audio_confidence_score ?? 0) * 100).toFixed(1)}% confidence) due to ${hasDecodedVideoAvailable ? 'contradictory decoded video' : ''}${hasDecodedVideoAvailable && hasIdentityConflict ? ' and ' : ''}${hasIdentityConflict ? `conflicting content identity (${researchEval.identity_relationship})` : ''}.`
+        );
+      } else {
+        overallAssessment = 'POSSIBLE_MATCH';
+        uncertaintyReasons.push(
+          `Independent acoustic analysis detected a partial audio match (${audioMatch?.matched_segments_count} segments, ${audioMatch?.matched_duration_sec.toFixed(1)}s, ${audioMatch?.audio_similarity_pct.toFixed(1)}% similarity) while decoded video was unavailable.`
+        );
+      }
     } else if (
       !hasIdentityConflict &&
       researchEval.identity_relationship === 'EXACT_TARGET_MATCH' &&
       matchedFramesCount >= 2 &&
-      confidenceScore >= 0.35 &&
+      effectiveVisualConfidence >= 0.35 &&
       minHammingDist <= 10 &&
       (visualSimilarityScore === undefined || visualSimilarityScore >= 0.84)
     ) {

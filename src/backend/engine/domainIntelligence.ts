@@ -79,17 +79,48 @@ const GENERAL_REFERENCE_DOMAINS = new Set([
   'en.wikipedia.org',
   'imdb.com',
   'rottentomatoes.com',
-  'Themoviedb.org',
   'themoviedb.org',
   'cricbuzz.com',
   'bbc.com',
   'bbc.co.uk',
   'theguardian.com',
   'reuters.com',
+  'apnews.com',
+  'nytimes.com',
+  'washingtonpost.com',
+  'forbes.com',
+  'cnn.com',
+  'yahoo.com',
   'ndtv.com',
   'timesofindia.indiatimes.com',
   'hindustantimes.com',
-  'indianexpress.com'
+  'indianexpress.com',
+  // Mainstream editorial, entertainment, and music/culture publishers
+  'elle.com',
+  'cosmopolitan.com',
+  'deadline.com',
+  'nme.com',
+  'variety.com',
+  'hollywoodreporter.com',
+  'rollingstone.com',
+  'billboard.com',
+  'pitchfork.com',
+  'people.com',
+  'usmagazine.com',
+  'ew.com',
+  'vulture.com',
+  'decider.com',
+  'harpersbazaar.com',
+  'esquire.com',
+  'vanityfair.com',
+  'vogue.com',
+  'glamour.com',
+  'gq.com',
+  'eonline.com',
+  'etonline.com',
+  'tmz.com',
+  'popcrush.com',
+  'genius.com'
 ]);
 
 const KNOWN_PIRACY_BRAND_TOKENS = new Set([
@@ -480,9 +511,67 @@ export class DomainIntelligenceEngine {
   }
 
   /**
+   * Returns true ONLY when an evidence record has explicit human confirmation
+   * of infringement. Automated classifications (such as FULL_COPY or POTENTIAL_MATCH)
+   * and unreviewed PENDING records NEVER count as confirmed infringements.
+   */
+  public static isHumanConfirmedInfringement(
+    ev: Pick<EvidenceRecord, 'review_decision' | 'match_status' | 'reviewed_by' | 'reviewed_at'>
+  ): boolean {
+    if (
+      ev.review_decision === 'FALSE_POSITIVE' ||
+      ev.review_decision === 'AUTHORIZED_LICENSEE' ||
+      ev.review_decision === 'PENDING'
+    ) {
+      return false;
+    }
+    if (ev.review_decision === 'CONFIRMED') {
+      return true;
+    }
+    // Support legacy human-reviewed records only when explicit review metadata is present
+    return ev.match_status === 'CONFIRMED_INFRINGEMENT' && Boolean(ev.reviewed_by || ev.reviewed_at);
+  }
+
+  /**
+   * Checks whether a media URL is actually hosted on the specified domain
+   * (or one of its subdomains / canonical domain) rather than on an external third-party host.
+   */
+  public static isMediaHostedOnDomain(
+    mediaUrl: string | undefined,
+    domain: string,
+    canonicalDomain?: string
+  ): boolean {
+    if (!mediaUrl) return false;
+    const mediaHost = this.normalizeDomain(mediaUrl);
+    if (!mediaHost) return false;
+    const targetDomain = this.normalizeDomain(domain);
+    if (!targetDomain) return false;
+
+    if (mediaHost === targetDomain || mediaHost.endsWith(`.${targetDomain}`)) {
+      return true;
+    }
+    if (canonicalDomain) {
+      const targetCanonical = this.normalizeDomain(canonicalDomain);
+      if (
+        targetCanonical &&
+        (mediaHost === targetCanonical || mediaHost.endsWith(`.${targetCanonical}`))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Classifies a domain based on concrete, traceable evidence.
-   * NEVER classifies a domain as VERIFIED_UNAUTHORIZED_CONTENT without forensic match evidence,
-   * and NEVER classifies a general domain as SUSPECTED_PIRACY_SOURCE based on weak keyword matches alone.
+   * Classification precedence safeguards:
+   * 1. Legitimate platforms (AUTHORIZED_OTT_PLATFORM, PUBLIC_VIDEO_PLATFORM, GENERAL_WEB_DOMAIN)
+   *    are evaluated BEFORE VERIFIED_UNAUTHORIZED_CONTENT so automated or individual-upload
+   *    matches never misclassify legitimate platforms or editorial publishers as piracy domains.
+   * 2. VERIFIED_UNAUTHORIZED_CONTENT requires explicit human-confirmed infringement AND
+   *    verified direct hosting attribution on the domain itself (never automated POTENTIAL_MATCH
+   *    or third-party embedded media alone).
+   * 3. General domains are never classified as SUSPECTED_PIRACY_SOURCE on weak keyword matches alone.
    */
   public static classifyDomainWithEvidence(params: {
     domain: string;
@@ -496,6 +585,7 @@ export class DomainIntelligenceEngine {
     candidateCount: number;
     potentialMatchCount: number;
     confirmedInfringementCount: number;
+    directlyHostedConfirmedInfringementCount?: number;
     maxForensicConfidence: number;
     maxMatchedFrames: number;
     isEmbeddedHostItself?: boolean;
@@ -510,31 +600,7 @@ export class DomainIntelligenceEngine {
     const brand = params.rootBrandToken.toLowerCase();
     const evidence: string[] = [];
 
-    // 1. Check for actual verified forensic evidence first
-    if (
-      params.confirmedInfringementCount > 0 ||
-      (params.potentialMatchCount > 0 && params.maxForensicConfidence >= 0.72 && params.maxMatchedFrames >= 2)
-    ) {
-      if (params.confirmedInfringementCount > 0) {
-        evidence.push(
-          `Confirmed unauthorized infringement backed by ${params.confirmedInfringementCount} verified forensic evidence record(s) (${params.maxMatchedFrames} matched keyframes, ${(params.maxForensicConfidence * 100).toFixed(1)}% confidence).`
-        );
-      } else {
-        evidence.push(
-          `Forensic visual/audio match verified across ${params.maxMatchedFrames} keyframes with ${(params.maxForensicConfidence * 100).toFixed(1)}% similarity.`
-        );
-      }
-      if (params.directMediaCount > 0) {
-        evidence.push(`Hosts ${params.directMediaCount} accessible direct media stream/file reference(s).`);
-      }
-      return {
-        classification: 'VERIFIED_UNAUTHORIZED_CONTENT',
-        confidence: Math.min(99, Math.max(82, Math.round(params.maxForensicConfidence * 100))),
-        evidence
-      };
-    }
-
-    // 2. Check Authorized Commercial OTT Platforms
+    // 1. Check Authorized Commercial OTT Platforms FIRST (cannot be overwritten by candidate matches)
     if (
       AUTHORIZED_OTT_DOMAINS.has(domain) ||
       AUTHORIZED_OTT_DOMAINS.has(canonical) ||
@@ -548,7 +614,7 @@ export class DomainIntelligenceEngine {
       };
     }
 
-    // 3. Check Public Video Hosting & Archive Platforms
+    // 2. Check Public Video Hosting & Archive Platforms BEFORE VERIFIED_UNAUTHORIZED_CONTENT
     if (
       PUBLIC_VIDEO_DOMAINS.has(domain) ||
       PUBLIC_VIDEO_DOMAINS.has(canonical) ||
@@ -556,7 +622,10 @@ export class DomainIntelligenceEngine {
     ) {
       evidence.push(`Public user-generated or archival video hosting platform (${domain}).`);
       if (params.candidateCount > 0) {
-        evidence.push(`${params.candidateCount} candidate video page(s) discovered; requires per-video forensic verification before classifying individual uploads as unauthorized.`);
+        evidence.push(`${params.candidateCount} candidate video page(s) discovered; requires per-video forensic verification and per-URL enforcement without reclassifying the hosting platform domain.`);
+      }
+      if (params.confirmedInfringementCount > 0) {
+        evidence.push(`${params.confirmedInfringementCount} individual upload(s) confirmed via human review for per-URL takedown while preserving platform domain classification.`);
       }
       return {
         classification: 'PUBLIC_VIDEO_PLATFORM',
@@ -565,15 +634,40 @@ export class DomainIntelligenceEngine {
       };
     }
 
-    // 4. Check General News / Encyclopedia / Scoreboard Reference Domains
+    // 3. Check General News / Editorial / Encyclopedia / Reference Domains BEFORE VERIFIED_UNAUTHORIZED_CONTENT
     if (
       GENERAL_REFERENCE_DOMAINS.has(domain) ||
       Array.from(GENERAL_REFERENCE_DOMAINS).some(d => domain.endsWith(`.${d}`))
     ) {
-      evidence.push(`Editorial, news, encyclopedia, or sports statistics domain (${domain}); no unauthorized media hosting indicators.`);
+      evidence.push(`Editorial, news, encyclopedia, or reference publisher domain (${domain}); protected against automated piracy classification.`);
+      if (params.embeddedHostsCount > 0) {
+        evidence.push(`References ${params.embeddedHostsCount} external embedded/media host(s); third-party media hosting is tracked separately from editorial publisher classification.`);
+      }
       return {
         classification: 'GENERAL_WEB_DOMAIN',
         confidence: 90,
+        evidence
+      };
+    }
+
+    // 4. Check for explicit human-confirmed infringement WITH direct hosting attribution on this domain
+    const verifiedDirectHostedCount =
+      params.directlyHostedConfirmedInfringementCount !== undefined
+        ? params.directlyHostedConfirmedInfringementCount
+        : params.directMediaCount > 0
+        ? params.confirmedInfringementCount
+        : 0;
+
+    if (params.confirmedInfringementCount > 0 && verifiedDirectHostedCount > 0) {
+      evidence.push(
+        `Human-confirmed unauthorized infringement backed by ${verifiedDirectHostedCount} directly hosted verified evidence record(s) (${params.maxMatchedFrames} matched keyframes, ${(params.maxForensicConfidence * 100).toFixed(1)}% confidence).`
+      );
+      if (params.directMediaCount > 0) {
+        evidence.push(`Directly hosts ${params.directMediaCount} accessible media stream/file reference(s) on ${domain}.`);
+      }
+      return {
+        classification: 'VERIFIED_UNAUTHORIZED_CONTENT',
+        confidence: Math.min(99, Math.max(85, Math.round(params.maxForensicConfidence * 100))),
         evidence
       };
     }
@@ -602,11 +696,17 @@ export class DomainIntelligenceEngine {
         evidence.push(`Associated candidate pages contain stream/download distribution patterns.`);
       }
       if (params.directMediaCount > 0) {
-        evidence.push(`Exposes ${params.directMediaCount} direct media link(s) (.mp4 / .m3u8).`);
+        evidence.push(`Directly exposes ${params.directMediaCount} media link(s) (.mp4 / .m3u8) hosted on ${domain}.`);
       }
-      evidence.push(
-        `Classified as SUSPECTED_PIRACY_SOURCE (not VERIFIED_UNAUTHORIZED_CONTENT) because forensic frame/audio verification has not yet confirmed an infringement match on this domain.`
-      );
+      if (params.confirmedInfringementCount > 0 && verifiedDirectHostedCount === 0) {
+        evidence.push(
+          `${params.confirmedInfringementCount} human-confirmed record(s) reference external/third-party media or lack direct hosting attribution on ${domain}; retained as SUSPECTED_PIRACY_SOURCE.`
+        );
+      } else {
+        evidence.push(
+          `Classified as SUSPECTED_PIRACY_SOURCE (not VERIFIED_UNAUTHORIZED_CONTENT) because no human-confirmed, directly hosted infringement has been established on this domain.`
+        );
+      }
       return {
         classification: 'SUSPECTED_PIRACY_SOURCE',
         confidence: isConfiguredSeed || isKnownPiracyBrand ? 85 : 74,
@@ -625,9 +725,9 @@ export class DomainIntelligenceEngine {
         evidence.push(`Discovered as an embedded video player or stream delivery host referenced via <iframe> / <video> / manifest.`);
       }
       if (params.directMediaCount > 0) {
-        evidence.push(`Serves ${params.directMediaCount} direct media or manifest URL(s).`);
+        evidence.push(`Directly serves ${params.directMediaCount} media or manifest URL(s) on ${domain}.`);
       }
-      evidence.push(`Awaiting forensic media comparison to determine whether hosted streams contain protected reference content.`);
+      evidence.push(`Awaiting human-confirmed forensic media verification to determine whether hosted streams contain protected reference content.`);
       return {
         classification: 'EMBED_OR_STREAM_HOST',
         confidence: 76,
@@ -635,10 +735,15 @@ export class DomainIntelligenceEngine {
       };
     }
 
-    // 7. Default: Unverified Candidate Domain (never classify on weak evidence alone)
+    // 7. Default: Unverified Candidate Domain (never classify on unreviewed matches or weak evidence alone)
     evidence.push(
-      `Discovered via ${params.discoveryOrigin} with ${params.candidateCount} candidate page(s), but lacks piracy infrastructure signatures or verified forensic match evidence.`
+      `Discovered via ${params.discoveryOrigin} with ${params.candidateCount} candidate page(s), but lacks piracy infrastructure signatures or human-confirmed, directly hosted infringement evidence.`
     );
+    if (params.confirmedInfringementCount > 0 && verifiedDirectHostedCount === 0) {
+      evidence.push(
+        `${params.confirmedInfringementCount} confirmed record(s) reference external/third-party media or lack direct hosting attribution on ${domain}; direct hosting is not inferred.`
+      );
+    }
     evidence.push(
       `Held as UNVERIFIED_CANDIDATE_DOMAIN in accordance with evidence-based classification safeguards.`
     );
@@ -681,11 +786,15 @@ export class DomainIntelligenceEngine {
       evidenceByDomain.set(dom, list);
     }
 
-    // Group candidates by domain
+    // Group candidates by domain and index by ID for media-host attribution checks
     const candidatesByDomain = new Map<string, CandidateItem[]>();
+    const candidateById = new Map<string, CandidateItem>();
     const redirectPairs = new Map<string, string>(); // sourceDomain -> finalDomain
 
     for (const cand of candidates) {
+      if (cand.id) {
+        candidateById.set(cand.id, cand);
+      }
       const dom = this.normalizeDomain(cand.domain || cand.source_url);
       if (!dom) continue;
       const list = candidatesByDomain.get(dom) || [];
@@ -745,8 +854,22 @@ export class DomainIntelligenceEngine {
         pagesByUrl.set(oldPage.canonical_url || oldPage.url, oldPage);
       }
 
+      let redirectTargetDomain = existing?.redirect_target_domain || redirectPairs.get(domain);
+
       const embeddedHostsSet = new Set<string>(existing?.embedded_hosts || []);
-      const directMediaSet = new Set<string>(existing?.direct_media_urls || []);
+      const directMediaSet = new Set<string>();
+      // Preserve existing direct_media_urls only when actually hosted on this domain;
+      // retain external media hosts cleanly under embeddedHostsSet without attributing direct hosting.
+      for (const existingMediaUrl of existing?.direct_media_urls || []) {
+        if (this.isMediaHostedOnDomain(existingMediaUrl, domain, redirectTargetDomain)) {
+          directMediaSet.add(existingMediaUrl);
+        } else {
+          const externalHost = this.normalizeDomain(existingMediaUrl);
+          if (externalHost && externalHost !== domain) {
+            embeddedHostsSet.add(externalHost);
+          }
+        }
+      }
       const matchedRefIdsSet = new Set<string>(existing?.matched_reference_ids || []);
 
       let earliestSeen = existing?.first_discovered_at || nowIso;
@@ -754,7 +877,6 @@ export class DomainIntelligenceEngine {
       let bestHttpStatus = existing?.last_http_status || 0;
       let bestLatencyMs = existing?.last_latency_ms || 0;
       let accessibilityStatus: DomainAccessibilityStatus = existing?.accessibility_status || 'UNKNOWN';
-      let redirectTargetDomain = existing?.redirect_target_domain || redirectPairs.get(domain);
 
       if (seedSrc) {
         if (seedSrc.last_scan_status === 'COMPLETED' || seedSrc.last_scan_status === 'PARTIAL') {
@@ -804,12 +926,29 @@ export class DomainIntelligenceEngine {
         }
 
         const directMediaForCand: string[] = [];
-        if (cand.media_url && /\.(mp4|m3u8|webm|mkv|ts)(\?|$)/i.test(cand.media_url)) {
-          directMediaSet.add(cand.media_url);
-          directMediaForCand.push(cand.media_url);
+        const embedsForCand: string[] = [];
+        const directMediaPattern = /\.(mp4|m3u8|webm|mkv|ts|mov)(\?|$)/i;
+        if (cand.media_url && directMediaPattern.test(cand.media_url)) {
+          // Distinguish direct hosting on this domain from third-party/external media hosts
+          if (this.isMediaHostedOnDomain(cand.media_url, domain, redirectTargetDomain)) {
+            directMediaSet.add(cand.media_url);
+            directMediaForCand.push(cand.media_url);
+          } else {
+            const mediaHost = this.normalizeDomain(cand.media_url);
+            if (mediaHost && mediaHost !== domain) {
+              embeddedHostsSet.add(mediaHost);
+            }
+            embedsForCand.push(cand.media_url);
+          }
+        } else if (
+          cand.source_url &&
+          directMediaPattern.test(cand.source_url) &&
+          this.isMediaHostedOnDomain(cand.source_url, domain, redirectTargetDomain)
+        ) {
+          directMediaSet.add(cand.source_url);
+          directMediaForCand.push(cand.source_url);
         }
 
-        const embedsForCand: string[] = [];
         if (cand.raw_headers_json) {
           try {
             const parsedHeaders = JSON.parse(cand.raw_headers_json);
@@ -847,14 +986,34 @@ export class DomainIntelligenceEngine {
       }
 
       const potentialMatchCount = domainEv.filter(
-        e => e.match_status === 'POTENTIAL_MATCH' || e.match_status === 'CONFIRMED_INFRINGEMENT'
-      ).length;
-      const confirmedInfringementCount = domainEv.filter(
         e =>
-          e.match_status === 'CONFIRMED_INFRINGEMENT' ||
-          e.review_decision === 'CONFIRMED' ||
-          e.match_classification === 'FULL_COPY'
+          (e.match_status === 'POTENTIAL_MATCH' || e.match_status === 'CONFIRMED_INFRINGEMENT') &&
+          e.review_decision !== 'FALSE_POSITIVE' &&
+          e.review_decision !== 'AUTHORIZED_LICENSEE'
       ).length;
+      const confirmedInfringementRecords = domainEv.filter(e =>
+        this.isHumanConfirmedInfringement(e)
+      );
+      const confirmedInfringementCount = confirmedInfringementRecords.length;
+
+      // Require direct hosting attribution on this domain for confirmed infringements:
+      // do not attribute third-party embedded media hosting to the referring/page domain
+      // and do not invent hosting relationships when media-host attribution is unavailable.
+      const directMediaFilePattern = /\.(mp4|m3u8|webm|mkv|ts|mov)(\?|$)/i;
+      const directlyHostedConfirmedInfringementCount = confirmedInfringementRecords.filter(ev => {
+        const cand = ev.candidate_id ? candidateById.get(ev.candidate_id) : undefined;
+        if (cand?.media_url) {
+          return this.isMediaHostedOnDomain(cand.media_url, domain, redirectTargetDomain);
+        }
+        if (cand?.source_url && directMediaFilePattern.test(cand.source_url)) {
+          return this.isMediaHostedOnDomain(cand.source_url, domain, redirectTargetDomain);
+        }
+        if (ev.candidate_url && directMediaFilePattern.test(ev.candidate_url)) {
+          return this.isMediaHostedOnDomain(ev.candidate_url, domain, redirectTargetDomain);
+        }
+        return false;
+      }).length;
+
       const maxForensicConfidence = domainEv.reduce((max, e) => Math.max(max, Number(e.confidence_score || 0)), 0);
       const maxMatchedFrames = domainEv.reduce((max, e) => Math.max(max, Number(e.matched_frames_count || 0)), 0);
 
@@ -882,6 +1041,7 @@ export class DomainIntelligenceEngine {
         candidateCount: Math.max(domainCands.length, associatedPages.length),
         potentialMatchCount,
         confirmedInfringementCount,
+        directlyHostedConfirmedInfringementCount,
         maxForensicConfidence,
         maxMatchedFrames,
         isEmbeddedHostItself: discoveryOrigin === 'EMBED_EXTRACTION',
@@ -940,6 +1100,12 @@ export class DomainIntelligenceEngine {
       if (rec.redirect_target_domain && !draftRecords.has(rec.redirect_target_domain)) {
         const targetDom = rec.redirect_target_domain;
         const targetBrand = this.extractRootBrandToken(targetDom);
+        // Only retain media URLs actually hosted on targetDom; never propagate source-domain
+        // unreviewed matches or VERIFIED_UNAUTHORIZED_CONTENT onto a redirect target without
+        // independent verified evidence attributed to targetDom itself.
+        const targetDirectMediaUrls = rec.direct_media_urls.filter(u =>
+          this.isMediaHostedOnDomain(u, targetDom)
+        );
         const classRes = this.classifyDomainWithEvidence({
           domain: targetDom,
           canonicalDomain: targetDom,
@@ -948,10 +1114,11 @@ export class DomainIntelligenceEngine {
           configuredSeedDomains,
           configuredSeedBrands,
           embeddedHostsCount: 0,
-          directMediaCount: rec.direct_media_count,
+          directMediaCount: targetDirectMediaUrls.length,
           candidateCount: rec.candidate_count,
-          potentialMatchCount: rec.potential_match_count,
-          confirmedInfringementCount: rec.confirmed_infringement_count,
+          potentialMatchCount: 0,
+          confirmedInfringementCount: 0,
+          directlyHostedConfirmedInfringementCount: 0,
           maxForensicConfidence: 0,
           maxMatchedFrames: 0,
           associatedPages: rec.associated_pages
@@ -976,12 +1143,12 @@ export class DomainIntelligenceEngine {
           related_mirror_domains: [rec.domain],
           associated_pages: rec.associated_pages,
           embedded_hosts: rec.embedded_hosts,
-          direct_media_urls: rec.direct_media_urls,
-          direct_media_count: rec.direct_media_count,
+          direct_media_urls: targetDirectMediaUrls,
+          direct_media_count: targetDirectMediaUrls.length,
           candidate_count: rec.candidate_count,
           matched_reference_ids: rec.matched_reference_ids,
-          potential_match_count: rec.potential_match_count,
-          confirmed_infringement_count: rec.confirmed_infringement_count,
+          potential_match_count: 0,
+          confirmed_infringement_count: 0,
           discovery_history: [
             {
               timestamp: nowIso,
@@ -1519,9 +1686,17 @@ export class DomainIntelligenceEngine {
       }
 
       for (const mediaUrl of inspected.directMediaUrls) {
-        if (!existingMediaUrls.has(mediaUrl)) {
-          existingMediaUrls.add(mediaUrl);
-          newDirectMediaFound++;
+        if (this.isMediaHostedOnDomain(mediaUrl, domain, inspected.finalDomain)) {
+          if (!existingMediaUrls.has(mediaUrl)) {
+            existingMediaUrls.add(mediaUrl);
+            newDirectMediaFound++;
+          }
+        } else {
+          const externalMediaHost = this.normalizeDomain(mediaUrl);
+          if (externalMediaHost && externalMediaHost !== domain && !existingEmbedHosts.has(externalMediaHost)) {
+            existingEmbedHosts.add(externalMediaHost);
+            newEmbeddedPlayersFound++;
+          }
         }
       }
 

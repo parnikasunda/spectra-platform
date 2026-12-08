@@ -530,7 +530,7 @@ export class VerifierEngine {
 
       if (comparison.audioMatch) {
         log(
-          `[Stage 5 Audio Verification] Status=${comparison.audioMatch.audio_match_status || 'UNAVAILABLE'}, Modality=${comparison.audioMatch.verification_modality || 'NONE'}, AudioSim=${comparison.audioMatch.audio_similarity_pct}%, AudioConf=${((comparison.audioMatch.audio_confidence_score ?? 0) * 100).toFixed(1)}%, MatchedSegments=${comparison.audioMatch.matched_segments_count ?? 0}/${comparison.audioMatch.total_compared_segments ?? candidateAudioFps.length}, BestAudioOffset=${comparison.audioMatch.best_temporal_offset_sec ?? 0}s, MinAudioHamming=${comparison.audioMatch.min_audio_hamming_dist ?? 64} bits.${comparison.audioMatch.audio_status_reason ? ` Reason: ${comparison.audioMatch.audio_status_reason}` : ''}`
+          `[Stage 5 Audio Verification] Status=${comparison.audioMatch.audio_match_status || 'UNAVAILABLE'}, Modality=${comparison.audioMatch.verification_modality || 'NONE'}, Alignment=${comparison.audioMatch.multimodal_alignment_status || 'NOT_APPLICABLE'}, AudioSim=${comparison.audioMatch.audio_similarity_pct}%, AudioConf=${((comparison.audioMatch.audio_confidence_score ?? 0) * 100).toFixed(1)}%, MatchedSegments=${comparison.audioMatch.matched_segments_count ?? 0}/${comparison.audioMatch.total_compared_segments ?? candidateAudioFps.length}, BestAudioOffset=${comparison.audioMatch.best_temporal_offset_sec ?? 0}s, MinAudioHamming=${comparison.audioMatch.min_audio_hamming_dist ?? 64} bits.${comparison.audioMatch.audio_status_reason ? ` Reason: ${comparison.audioMatch.audio_status_reason}` : ''}${comparison.audioMatch.multimodal_alignment_warning ? ` Warning: ${comparison.audioMatch.multimodal_alignment_warning}` : ''}`
         );
       }
 
@@ -710,8 +710,11 @@ export class VerifierEngine {
       existingMethods.push('frame_match');
     }
     if (
+      overallAssessmentState === 'MATCH_FOUND' &&
       evidence?.audio_match?.has_audio &&
       evidence.audio_match.audio_match_status === 'MATCHED' &&
+      (evidence.audio_match.verification_modality === 'MULTIMODAL' ||
+        evidence.audio_match.verification_modality === 'AUDIO_ONLY') &&
       (evidence.audio_match.matched_segments_count ?? 0) >= 2 &&
       !existingMethods.includes('audio_match')
     ) {

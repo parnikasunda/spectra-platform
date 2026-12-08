@@ -841,6 +841,23 @@ export interface AudioMatchMetrics {
     | 'NO_AUDIO_STREAM'
     | 'REFERENCE_AUDIO_UNAVAILABLE';
   verification_modality?: 'MULTIMODAL' | 'VISUAL_ONLY' | 'AUDIO_ONLY' | 'NONE';
+  multimodal_alignment_status?:
+    | 'ALIGNED'
+    | 'OFFSET_CONFLICT'
+    | 'VISUAL_ONLY'
+    | 'AUDIO_ONLY'
+    | 'NOT_APPLICABLE';
+  multimodal_alignment_warning?: string;
+  multimodal_bonus_applied?: number;
+  multimodal_aligned_segment_pairs?: Array<{
+    visual_segment_id: string;
+    audio_segment_index: number;
+    visual_offset_sec: number;
+    audio_offset_sec: number;
+    offset_diff_sec: number;
+  }>;
+  visual_only_is_match?: boolean;
+  visual_only_confidence_score?: number;
   audio_confidence_score?: number;
   audio_similarity_pct: number;
   matched_duration_sec: number;
